@@ -1,0 +1,436 @@
+"""
+feishu-happy 守护进程主循环。
+
+通过 `feishu_happy.cli` 启动，cli 调用 start(config) 进入这里。
+原 cc_bridge.main 重命名而来，凭证/cwd 从 config 注入。
+"""
+import asyncio
+import base64
+import json
+import logging
+import os
+import signal
+import sys
+import threading
+from pathlib import Path
+
+import lark_oapi as lark
+from lark_oapi.api.im.v1.model.p2_im_message_receive_v1 import P2ImMessageReceiveV1
+
+from feishu_happy import claude_runner, thread_router
+from feishu_happy.config import Config
+from feishu_happy.message_handler import handle_message, set_allowed_users
+from feishu_happy.feishu_sdk import download_image, reply_rich_card, send_rich_card
+
+log = logging.getLogger("feishu_happy.service")
+
+# ── 单实例锁（PID 文件） ───────────────────────────────────────────────────────
+_PID_FILE = Path.home() / ".feishu-happy" / "service.pid"
+
+
+def _acquire_singleton() -> None:
+    """检测并杀掉已有实例，然后写入当前 PID。"""
+    _PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if _PID_FILE.exists():
+        try:
+            old_pid = int(_PID_FILE.read_text().strip())
+            if old_pid != os.getpid():
+                os.kill(old_pid, signal.SIGTERM)
+                log.warning("已终止旧实例 PID=%d", old_pid)
+        except (ValueError, ProcessLookupError):
+            pass
+    _PID_FILE.write_text(str(os.getpid()))
+
+
+def _release_singleton() -> None:
+    try:
+        _PID_FILE.unlink()
+    except FileNotFoundError:
+        pass
+
+
+# ── 运行时填充（start() 注入）────────────────────────────────────────────────
+APP_ID: str = ""
+APP_SECRET: str = ""
+BOT_OPEN_ID: str = os.getenv("FEISHU_HAPPY_BOT_OPEN_ID", "")
+
+# ── 待处理图片（等用户补充问题）────────────────────────────────────────────────
+# key 用 (chat_id, sender_id)：群里每个人独立缓存，避免互相串图
+_pending_images: dict[tuple[str, str], bytes] = {}
+
+# ── 去重 ─────────────────────────────────────────────────────────────────────
+_processed: set[str] = set()
+_MAX_PROCESSED = 500
+
+
+def _dedup(message_id: str) -> bool:
+    """返回 True 表示已处理过，应跳过。"""
+    if message_id in _processed:
+        return True
+    _processed.add(message_id)
+    if len(_processed) > _MAX_PROCESSED:
+        # 简单清理：保留最近一半
+        to_remove = list(_processed)[:_MAX_PROCESSED // 2]
+        for mid in to_remove:
+            _processed.discard(mid)
+    return False
+
+
+# ── 飞书客户端 ───────────────────────────────────────────────────────────────
+# 延迟初始化：start() 注入凭证后才能 build；否则构造出来的 client 会用空凭证
+_client: lark.Client | None = None
+
+
+def _make_client() -> lark.Client:
+    return (
+        lark.Client.builder()
+        .app_id(APP_ID)
+        .app_secret(APP_SECRET)
+        .log_level(lark.LogLevel.WARNING)
+        .build()
+    )
+
+# ── asyncio 事件循环（在独立线程运行）───────────────────────────────────────
+_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_loop() -> asyncio.AbstractEventLoop:
+    global _loop
+    if _loop is None or _loop.is_closed():
+        _loop = asyncio.new_event_loop()
+        t = threading.Thread(target=_loop.run_forever, daemon=True)
+        t.start()
+    return _loop
+
+
+# ── 引用上下文提取 ────────────────────────────────────────────────────────────
+
+def _extract_card_text(content) -> str:
+    """从 interactive 卡片 JSON 中提取文字。
+
+    兼容：
+    - API 简化格式：{"title": "...", "elements": [[{"tag":"text","text":"..."}, ...], ...]}
+    - v1 卡片：{"header":..., "elements": [{"tag":"div","text":{"tag":"lark_md","content":"..."}}]}
+    - v2 卡片：{"schema":"2.0", "header":..., "body": {"elements": [{"tag":"markdown","content":"..."}, {"tag":"code_block","language":"...","text":"..."}]}}
+    """
+    parts: list[str] = []
+    if isinstance(content, dict):
+        title = content.get("header", {}).get("title", {}).get("content", "") \
+            or content.get("title", "")
+        if title:
+            parts.append(f"**{title}**")
+        # v2 schema：elements 在 body 里
+        elements = content.get("body", {}).get("elements") or content.get("elements", [])
+    elif isinstance(content, list):
+        elements = content
+    else:
+        return ""
+    for elem in elements:
+        if isinstance(elem, list):
+            # API 简化格式：一段是 list，元素 {tag:text,text:""}
+            line_parts = []
+            for sub in elem:
+                if not isinstance(sub, dict):
+                    continue
+                tag = sub.get("tag")
+                if tag == "text":
+                    line_parts.append(sub.get("text", ""))
+                elif tag == "a":
+                    line_parts.append(sub.get("text", "") or sub.get("href", ""))
+            if line_parts:
+                parts.append("".join(line_parts))
+            continue
+        if not isinstance(elem, dict):
+            continue
+        tag = elem.get("tag")
+        if tag == "div":
+            t = elem.get("text", {})
+            if isinstance(t, dict) and t.get("tag") == "lark_md":
+                c = t.get("content", "")
+                if c:
+                    parts.append(c)
+        elif tag == "markdown":
+            c = elem.get("content", "")
+            if c:
+                parts.append(c)
+        elif tag == "code_block":
+            lang = (elem.get("language") or "").lower()
+            text = elem.get("text", "")
+            if text:
+                parts.append(f"```{lang}\n{text}\n```")
+    return "\n".join(parts)[:2000]
+
+
+def _fetch_parent_text(parent_id: str) -> str:
+    """获取父消息文本用于引用上下文。
+
+    优先查本地自发卡片缓存（飞书 GetMessage 对 interactive 只返回 title，
+    拿不到正文）；命中失败再降级到 API。
+    """
+    if not parent_id:
+        return ""
+
+    from feishu_happy.message_handler import lookup_card
+    cached = lookup_card(parent_id)
+    if cached:
+        log.info("fetch_parent_text: source=cache id=%s len=%d", parent_id, len(cached))
+        return cached[:2000]
+
+    try:
+        from lark_oapi.api.im.v1 import GetMessageRequest
+        req = GetMessageRequest.builder().message_id(parent_id).build()
+        resp = _client.im.v1.message.get(req)
+        if not resp.success() or not resp.data or not resp.data.items:
+            log.warning("fetch_parent_text failed: id=%s code=%s", parent_id, resp.code)
+            return ""
+        m = resp.data.items[0]
+        mtype = getattr(m, "msg_type", None) or getattr(m, "message_type", None)
+        raw = m.body.content if getattr(m, "body", None) else "{}"
+        try:
+            content = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            content = {}
+        log.info("fetch_parent_text: source=api id=%s mtype=%s", parent_id, mtype)
+        if mtype == "text":
+            if isinstance(content, dict):
+                return content.get("text", "").strip()
+        elif mtype == "post":
+            texts = []
+            data = content if isinstance(content, dict) else {}
+            for para in data.get("content", []):
+                for elem in para:
+                    if isinstance(elem, dict) and elem.get("tag") == "text":
+                        texts.append(elem.get("text", ""))
+            return "".join(texts).strip()[:2000]
+        elif mtype == "interactive":
+            return _extract_card_text(content)
+        return ""
+    except Exception as exc:
+        log.warning("fetch_parent_text error: %s", exc)
+        return ""
+
+
+# ── 消息事件处理 ─────────────────────────────────────────────────────────────
+def on_message(data: P2ImMessageReceiveV1) -> None:
+    """飞书 WebSocket 消息回调（同步上下文）。"""
+    try:
+        _on_message_inner(data)
+    except Exception:
+        log.exception("on_message 未捕获异常")
+
+
+def _is_at_bot(msg) -> bool:
+    """群消息：判断是否 @ 了本机器人。
+
+    需要 CC_BRIDGE_BOT_OPEN_ID 环境变量。未配置时退化为"消息含任意 mention 即视为 @ 机器人"，
+    此举会导致 A @ B 也触发，仅作启动调试用，正式运行务必填上 open_id。
+    """
+    mentions = getattr(msg, "mentions", None) or []
+    if not mentions:
+        return False
+    if not BOT_OPEN_ID:
+        return True  # 退化模式
+    for m in mentions:
+        mid = getattr(m, "id", None)
+        if mid and getattr(mid, "open_id", "") == BOT_OPEN_ID:
+            return True
+    return False
+
+
+def _strip_mentions(text: str, msg) -> str:
+    """把 text 里的 @_user_N placeholder 全部去掉。"""
+    mentions = getattr(msg, "mentions", None) or []
+    for m in mentions:
+        key = getattr(m, "key", "")
+        if key:
+            text = text.replace(key, "")
+    return text.strip()
+
+
+def _on_message_inner(data: P2ImMessageReceiveV1) -> None:
+    msg = data.event.message if data.event else None
+    if not msg:
+        return
+
+    # P2P 私聊全收；群聊只收 @ 机器人的消息
+    if msg.chat_type == "p2p":
+        pass
+    elif msg.chat_type == "group":
+        if not _is_at_bot(msg):
+            return
+    else:
+        return
+
+    message_id = msg.message_id
+    if _dedup(message_id):
+        return
+
+    sender_id = ""
+    if data.event.sender and data.event.sender.sender_id:
+        sender_id = data.event.sender.sender_id.open_id or ""
+
+    chat_id = msg.chat_id
+    msg_type = msg.message_type
+
+    log.info(
+        "📨 收到消息: type=%s chat_type=%s chat_id=%s sender=%s",
+        msg_type, msg.chat_type, chat_id, sender_id,
+    )
+
+    # 提取文本
+    text = ""
+    image_bytes = None
+
+    pending_key = (chat_id, sender_id)
+
+    if msg_type == "text":
+        try:
+            content = json.loads(msg.content)
+            text = content.get("text", "").strip()
+            text = _strip_mentions(text, msg)
+        except (json.JSONDecodeError, TypeError):
+            return
+
+    elif msg_type == "image":
+        # 纯图片消息：先存图，提示用户补充问题
+        try:
+            content = json.loads(msg.content)
+            image_key = content.get("image_key", "")
+            if image_key:
+                b64, _ = download_image(_client, message_id, image_key)
+                if b64:
+                    image_bytes = base64.b64decode(b64)
+        except Exception as exc:
+            log.warning("图片处理失败: %s", exc)
+            return
+        if image_bytes:
+            _pending_images[pending_key] = image_bytes
+            reply_rich_card(_client, message_id, "📷 已收到图片", "请问您有什么问题？", "blue")
+            return
+
+    elif msg_type == "post":
+        # 富文本消息（可能包含图片+文字+引用块）
+        try:
+            content = json.loads(msg.content)
+            paragraphs = content.get("content", [])
+            texts = []
+            quote_parts: list[str] = []
+            for para in paragraphs:
+                for elem in para:
+                    if elem.get("tag") == "text":
+                        texts.append(elem.get("text", ""))
+                    elif elem.get("tag") == "img":
+                        image_key = elem.get("image_key", "")
+                        if image_key and not image_bytes:
+                            b64, _ = download_image(_client, message_id, image_key)
+                            if b64:
+                                image_bytes = base64.b64decode(b64)
+                    elif elem.get("tag") == "quote":
+                        # quote 元素：content 字符串 或 嵌套 elements
+                        q = elem.get("content", "") or elem.get("text", "")
+                        if not q and isinstance(elem.get("elements"), list):
+                            q = "".join(
+                                e.get("text", "") for e in elem["elements"]
+                                if isinstance(e, dict) and e.get("tag") == "text"
+                            )
+                        if q:
+                            quote_parts.append(str(q).strip())
+            text = _strip_mentions("".join(texts).strip(), msg)
+            if not text and image_bytes:
+                # post 有图无文字：同纯图片处理，等用户补充问题
+                _pending_images[pending_key] = image_bytes
+                reply_rich_card(_client, message_id, "📷 已收到图片", "请问您有什么问题？", "blue")
+                return
+            # 命令（/cmd）不挂引用上下文，避免 message_handler 的 startswith("/") 判定被 [引用内容] 前缀绕过
+            if quote_parts and not text.startswith("/"):
+                ctx = "\n".join(quote_parts)
+                text = f"[引用内容]\n{ctx}\n---\n{text}" if text else ctx
+        except Exception as exc:
+            log.warning("富文本处理失败: %s", exc)
+            return
+    else:
+        return
+
+    # 回复型引用：parent_id 有值且尚无引用上下文时，拉取父消息
+    # 命令（/cmd）跳过：保持以 "/" 开头让 message_handler 走命令分支
+    parent_id = getattr(msg, "parent_id", None) or ""
+    if parent_id and not text.startswith("[引用内容]") and not text.startswith("/"):
+        parent_text = _fetch_parent_text(parent_id)
+        if parent_text:
+            text = f"[引用内容]\n{parent_text}\n---\n{text}" if text else parent_text
+
+    if not text and not image_bytes:
+        return
+
+    # 有文字时，检查是否有待处理的图片并附上
+    if text and not image_bytes and pending_key in _pending_images:
+        image_bytes = _pending_images.pop(pending_key)
+        log.info("附加待处理图片: %s", pending_key)
+
+    # 提交到异步事件循环执行
+    loop = _get_loop()
+    asyncio.run_coroutine_threadsafe(
+        handle_message(
+            _client, chat_id, text,
+            image_bytes=image_bytes,
+            sender_id=sender_id,
+            message_id=message_id,
+            parent_id=parent_id,
+        ),
+        loop,
+    )
+
+
+# ── 启动 ─────────────────────────────────────────────────────────────────────
+def start(cfg: Config) -> None:
+    """从 cli 调用：注入配置 → 启动 WebSocket 长连接（阻塞）。"""
+    global APP_ID, APP_SECRET, _client
+
+    # 1. 注入配置到各模块的全局
+    APP_ID = cfg.feishu.app_id
+    APP_SECRET = cfg.feishu.app_secret
+
+    claude_runner.configure(
+        claude_bin=cfg.runtime.claude_bin,
+        default_cwd=cfg.runtime.default_cwd,
+        allowed_cwd_prefix=cfg.runtime.allowed_cwd_prefix,
+        max_timeout=cfg.runtime.max_timeout,
+    )
+    thread_router.configure(
+        default_cwd=cfg.runtime.default_cwd,
+        allowed_cwd_prefix=cfg.runtime.allowed_cwd_prefix,
+        max_concurrency=cfg.runtime.global_concurrency,
+    )
+    set_allowed_users(cfg.access.allowed_user_ids)
+
+    # 2. 构建飞书 client
+    _client = _make_client()
+
+    # 3. 单实例锁
+    _acquire_singleton()
+    try:
+        log.info("feishu-happy 启动 — App ID: %s  PID: %d", APP_ID, os.getpid())
+        if cfg.access.allowed_user_ids:
+            log.info("白名单 %d 人", len(cfg.access.allowed_user_ids))
+        else:
+            log.info("白名单未启用（所有人可用）")
+
+        # 4. 事件分发器
+        handler = (
+            lark.EventDispatcherHandler.builder("", "")
+            .register_p2_im_message_receive_v1(on_message)
+            .build()
+        )
+
+        # 5. WebSocket 长连接
+        cli = lark.ws.Client(
+            APP_ID,
+            APP_SECRET,
+            event_handler=handler,
+            log_level=lark.LogLevel.INFO,
+        )
+
+        log.info("等待飞书消息…")
+        cli.start()  # 阻塞
+    finally:
+        _release_singleton()

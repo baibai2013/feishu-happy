@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "feishu-happy"
+version = "0.1.0"
+description = "飞书 ↔ Claude Code CLI 桥接守护进程：在飞书里跟 Claude Code 对话"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "liyijiang" }]
+license = { text = "MIT" }
+keywords = ["claude", "claude-code", "feishu", "lark", "bot", "bridge"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Communications :: Chat",
+]
+
+dependencies = [
+    "lark-oapi>=1.4.7",
+    "Pillow>=10.0.0",
+    "tomli>=2.0; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7",
+    "ruff>=0.1",
+]
+
+[project.scripts]
+feishu-happy = "feishu_happy.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/liyijiang/feishu-happy"
+Issues = "https://github.com/liyijiang/feishu-happy/issues"
+
+[tool.setuptools.packages.find]
+include = ["feishu_happy*"]
