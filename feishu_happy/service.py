@@ -62,6 +62,7 @@ _pending_images: dict[tuple[str, str], list[bytes]] = {}
 _pending_images_at: dict[tuple[str, str], float] = {}
 _PENDING_TTL = 300        # 5 min
 _PENDING_MAX = 200        # LRU cap
+_MAX_IMAGES_PER_MSG = 6   # Claude 多模态请求上限,溢出截断 + 提示卡
 
 
 def _pending_put(key: tuple[str, str], chunk: bytes) -> None:
@@ -426,6 +427,16 @@ def _on_message_inner(data: P2ImMessageReceiveV1) -> None:
     if text and not image_bytes_list and pending_key in _pending_images:
         image_bytes_list = _pending_pop(pending_key)
         log.info("附加待处理图片: %s n=%d", pending_key, len(image_bytes_list))
+
+    # 单消息图片硬上限,Claude 一次能咀嚼的多模态条数有限
+    if len(image_bytes_list) > _MAX_IMAGES_PER_MSG:
+        dropped = len(image_bytes_list) - _MAX_IMAGES_PER_MSG
+        image_bytes_list = image_bytes_list[:_MAX_IMAGES_PER_MSG]
+        reply_rich_card(
+            _client, message_id, "⚠️ 图片过多",
+            f"超过单消息图片上限({_MAX_IMAGES_PER_MSG} 张),已丢弃后 {dropped} 张。",
+            "orange",
+        )
 
     # 提交到异步事件循环执行
     loop = _get_loop()
