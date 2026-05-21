@@ -485,6 +485,35 @@ def fetch_recent_image(client: lark.Client, chat_id: str, within_seconds: int = 
     return "", ""
 
 
+def download_file_resource(client: lark.Client, message_id: str, file_key: str,
+                           save_path: Path | str) -> bool:
+    """Download a file-type resource by message_id+file_key, write to save_path.
+
+    根据 message_id + file_key 下载文件资源,写入 save_path,父目录自动创建.
+    任何 SDK / IO 异常都会被吞掉并返回 False,不让上层崩.
+    """
+    try:
+        target = Path(save_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        req = (
+            GetMessageResourceRequest.builder()
+            .message_id(message_id)
+            .file_key(file_key)
+            .type("file")
+            .build()
+        )
+        resp = client.im.v1.message_resource.get(req)
+        if not resp.success() or resp.file is None:
+            log.error("download_file_resource failed: code=%s msg=%s",
+                      getattr(resp, "code", "?"), getattr(resp, "msg", "?"))
+            return False
+        target.write_bytes(resp.file.read())
+        return True
+    except Exception as exc:
+        log.warning("download_file_resource error: %s", exc)
+        return False
+
+
 def download_image(client: lark.Client, message_id: str, image_key: str) -> tuple[str, str]:
     import base64
     req = (
