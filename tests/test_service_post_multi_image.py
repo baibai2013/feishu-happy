@@ -19,7 +19,8 @@ def test_collect_post_images_multi(monkeypatch, red_png, blue_png):
         [{"tag": "text", "text": "look at "}, {"tag": "img", "image_key": "k1"}],
         [{"tag": "img", "image_key": "k2"}, {"tag": "text", "text": " and "}],
     ]})
-    texts, imgs, quotes = service._collect_post(MagicMock(), "mid", json.loads(content))
+    texts, imgs, quotes, files = service._collect_post(MagicMock(), "mid", json.loads(content))
+    assert files == []
     assert "look at" in "".join(texts)
     assert imgs == [red_png, blue_png]
     assert quotes == []
@@ -32,7 +33,8 @@ def test_collect_post_quote(monkeypatch):
         [{"tag": "quote", "content": "previous reply"}],
         [{"tag": "text", "text": "now my q"}],
     ]}))
-    texts, imgs, quotes = service._collect_post(MagicMock(), "mid", content)
+    texts, imgs, quotes, files = service._collect_post(MagicMock(), "mid", content)
     assert quotes == ["previous reply"]
+    assert files == []
     assert "now my q" in "".join(texts)
     assert imgs == []

@@ -195,15 +195,17 @@ def _extract_card_text(content) -> str:
     return "\n".join(parts)[:2000]
 
 
-def _collect_post(client, message_id: str, content: dict) -> tuple[list[str], list[bytes], list[str]]:
-    """Walk a post message body and return (texts, image_bytes_list, quote_parts).
+def _collect_post(client, message_id: str, content: dict) -> tuple[list[str], list[bytes], list[str], list[dict]]:
+    """Walk a post message body and return (texts, image_bytes_list, quote_parts, file_metas).
 
     飞书 post.content 是 paragraphs[paragraphs[element]] 的二维结构.
     img/quote 都按出现顺序枚举,不再"只挑第一张"——MVP-1 §4.2.1 多图支持.
+    file 元素(MVP-2 §Task 7)按出现顺序拆出 file_meta dict,交给 _ingest_metas 落盘.
     """
     texts: list[str] = []
     imgs: list[bytes] = []
     quotes: list[str] = []
+    file_metas: list[dict] = []
     for para in (content.get("content") or []):
         for elem in para:
             if not isinstance(elem, dict):
@@ -226,7 +228,13 @@ def _collect_post(client, message_id: str, content: dict) -> tuple[list[str], li
                     )
                 if q:
                     quotes.append(str(q).strip())
-    return texts, imgs, quotes
+            elif tag == "file":
+                file_metas.append({
+                    "file_key": elem.get("file_key", ""),
+                    "file_name": elem.get("file_name", "") or "unnamed",
+                    "file_size": elem.get("file_size", 0),
+                })
+    return texts, imgs, quotes, file_metas
 
 
 def _fetch_parent_payload(parent_id: str) -> tuple[str, list[bytes]]:
@@ -268,7 +276,7 @@ def _fetch_parent_payload(parent_id: str) -> tuple[str, list[bytes]]:
             return "", ([base64.b64decode(b64)] if b64 else [])
         if mtype == "post":
             data = content if isinstance(content, dict) else {}
-            texts, imgs, _quotes = _collect_post(_client, parent_id, data)
+            texts, imgs, _quotes, _files = _collect_post(_client, parent_id, data)
             return "".join(texts).strip()[:2000], imgs
         if mtype == "interactive":
             return (cached or _extract_card_text(content))[:2000], []
@@ -425,14 +433,16 @@ def _on_message_inner(data: P2ImMessageReceiveV1) -> None:
             return
 
     elif msg_type == "post":
-        # 富文本消息（可能包含图片+文字+引用块）
+        # 富文本消息（可能包含图片+文字+引用块+附件）
         try:
             content = json.loads(msg.content)
-            texts, post_imgs, quote_parts = _collect_post(_client, message_id, content)
+            texts, post_imgs, quote_parts, post_file_metas = _collect_post(
+                _client, message_id, content,
+            )
             image_bytes_list.extend(post_imgs)
             text = _strip_mentions("".join(texts).strip(), msg)
-            if not text and image_bytes_list:
-                # post 有图无文字：同纯图片处理，等用户补充问题
+            if not text and image_bytes_list and not post_file_metas:
+                # post 有图无文字且没有附件：同纯图片处理，等用户补充问题
                 for b in image_bytes_list:
                     _pending_put(pending_key, b)
                 reply_rich_card(_client, message_id, "📷 已收到图片", "请问您有什么问题？", "blue")
@@ -441,6 +451,17 @@ def _on_message_inner(data: P2ImMessageReceiveV1) -> None:
             if quote_parts and not text.startswith("/"):
                 ctx = "\n".join(quote_parts)
                 text = f"[引用内容]\n{ctx}\n---\n{text}" if text else ctx
+            # post 内含 file 元素 → 全部落盘并把 prompt 片段拼到 text 末尾
+            if post_file_metas:
+                prompt_extra, post_file_paths = _ingest_metas(
+                    _client, message_id, chat_id, post_file_metas,
+                )
+                if not post_file_paths:
+                    reply_rich_card(_client, message_id,
+                                    "❌ 文件下载失败", "请重发或检查机器人权限。", "red")
+                    return
+                text = f"{text}\n\n{prompt_extra}" if text else prompt_extra
+                file_paths.extend(post_file_paths)
         except Exception as exc:
             log.warning("富文本处理失败: %s", exc)
             return
