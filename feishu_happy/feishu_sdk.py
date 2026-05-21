@@ -11,6 +11,8 @@ from pathlib import Path
 
 import lark_oapi as lark
 from lark_oapi.api.im.v1 import (
+    CreateFileRequest,
+    CreateFileRequestBody,
     CreateImageRequest,
     CreateImageRequestBody,
     CreateMessageReactionRequest,
@@ -63,6 +65,77 @@ def send_card(client: lark.Client, chat_id: str, title: str, content: str, color
     resp = client.im.v1.message.create(req)
     if not resp.success():
         log.error("send_card failed: %s %s", resp.code, resp.msg)
+
+
+# Extension → Feishu file_type mapping (cherry-picked from company sender.py).
+# 扩展名 → 飞书 file_type 映射,与 company 一致.
+_FILE_TYPE_BY_EXT = {
+    ".pdf": "pdf",
+    ".doc": "doc", ".docx": "doc",
+    ".xls": "xls", ".xlsx": "xls", ".csv": "xls",
+    ".ppt": "ppt", ".pptx": "ppt",
+    ".mp4": "mp4", ".mov": "mp4",
+    ".opus": "opus",
+}
+_FILE_MAX_BYTES = 30 * 1024 * 1024  # 30 MB Feishu doc limit / 飞书 30MB 上限
+
+
+def upload_file(client: lark.Client, file_path: str) -> str | None:
+    """Upload local file to Feishu, return file_key. None on any failure (no raise).
+
+    本地文件 → 飞书 file_key;失败返回 None,不抛异常."""
+    p = Path(file_path)
+    if not p.is_file():
+        log.error("upload_file: file not found %s", file_path)
+        return None
+    size = p.stat().st_size
+    if size <= 0:
+        log.error("upload_file: file empty %s", file_path)
+        return None
+    if size > _FILE_MAX_BYTES:
+        log.error("upload_file: %s exceeds 30MB cap (%.1fMB)",
+                  p.name, size / 1024 / 1024)
+        return None
+    file_type = _FILE_TYPE_BY_EXT.get(p.suffix.lower(), "stream")
+    try:
+        with open(p, "rb") as f:
+            body = (CreateFileRequestBody.builder()
+                    .file_type(file_type).file_name(p.name).file(f).build())
+            req = CreateFileRequest.builder().request_body(body).build()
+            resp = client.im.v1.file.create(req)
+        if not resp.success() or not resp.data or not resp.data.file_key:
+            log.error("upload_file failed: %s %s", resp.code, resp.msg)
+            return None
+        return resp.data.file_key
+    except Exception as exc:
+        log.error("upload_file error: %s", exc)
+        return None
+
+
+def send_file_msg(client: lark.Client, chat_id: str, file_path: str,
+                  caption: str | None = None) -> bool:
+    """Upload + send msg_type=file. Optional caption sent as separate text msg.
+
+    上传 + 发 file 消息;caption 不为空时,在 file 消息后追发一条 text.
+    caption 失败不影响主返回值(file 已发出去就算成功)."""
+    file_key = upload_file(client, file_path)
+    if not file_key:
+        return False
+    body = (CreateMessageRequestBody.builder()
+            .receive_id(chat_id).msg_type("file")
+            .content(json.dumps({"file_key": file_key})).build())
+    req = (CreateMessageRequest.builder()
+           .receive_id_type("chat_id").request_body(body).build())
+    resp = client.im.v1.message.create(req)
+    if not resp.success():
+        log.error("send_file_msg failed: %s %s", resp.code, resp.msg)
+        return False
+    if caption:
+        try:
+            send_text(client, chat_id, caption)
+        except Exception as exc:
+            log.warning("send_file_msg caption send failed: %s", exc)
+    return True
 
 
 _TABLE_SEP_RE = re.compile(r'^[\s|:\-]+$')
