@@ -18,6 +18,19 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB,Claude 单图上限上下浮动
 # Walk depth cap to avoid pathological deep trees / 防深目录递归爆炸
 _MAX_DEPTH = 4
 
+# Image extensions excluded from file scan (images go through the image channel).
+# 文件扫描默认排除的图片扩展名(图片走 image 通道).
+DEFAULT_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"})
+# Noise extensions also excluded by default / 默认还排除的噪音扩展名.
+DEFAULT_EXCLUDE_EXTS_EXTRA = frozenset({".pyc", ".log"})
+# Directory names skipped when walking the cwd / 扫描时跳过的目录名.
+_SKIP_DIR_NAMES = frozenset({
+    ".git", "__pycache__", "node_modules", ".venv", ".pytest_cache",
+})
+# Default 30MB cap aligned with feishu_sdk._FILE_MAX_BYTES.
+# 30MB 上限与 feishu_sdk 对齐.
+_DEFAULT_FILE_MAX_BYTES = 30 * 1024 * 1024
+
 
 def _verify_image(p: Path) -> bool:
     """Pillow.verify guards against corrupt files; svg goes by-bytes only.
@@ -87,3 +100,42 @@ def scan_new_images(
         candidates.append((st.st_mtime, f))
     candidates.sort(key=lambda kv: kv[0])
     return [p for _, p in candidates[:max_n]]
+
+
+def scan_new_files(
+    cwd: str | Path,
+    since_ts: float,
+    exclude_exts: set[str] | frozenset[str] | None = None,
+    *,
+    max_size_bytes: int = _DEFAULT_FILE_MAX_BYTES,
+    max_results: int = 32,
+) -> list[Path]:
+    """Return non-image files in cwd modified after since_ts, oldest first.
+
+    扫 cwd 找 since_ts 后新增/修改的非图文件;按 mtime 升序;
+    excludes 默认 = 图扩展 ∪ 噪音扩展;
+    .git / __pycache__ / node_modules / .venv / .pytest_cache 整目录跳过;
+    单文件 > max_size_bytes 跳过;最多返回 max_results 个."""
+    if exclude_exts is None:
+        exclude_exts = DEFAULT_IMAGE_EXTS | DEFAULT_EXCLUDE_EXTS_EXTRA
+    excludes = {(e or "").lower() for e in exclude_exts}
+    root = Path(cwd)
+    if not root.is_dir():
+        return []
+    candidates: list[tuple[float, Path]] = []
+    for p in _walk(root):
+        if any(part in _SKIP_DIR_NAMES for part in p.parts):
+            continue
+        if p.suffix.lower() in excludes:
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if st.st_mtime <= since_ts:
+            continue
+        if st.st_size <= 0 or st.st_size > max_size_bytes:
+            continue
+        candidates.append((st.st_mtime, p.resolve()))
+    candidates.sort(key=lambda kv: kv[0])
+    return [p for _, p in candidates[:max_results]]
