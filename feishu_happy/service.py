@@ -12,6 +12,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 
 import lark_oapi as lark
@@ -56,7 +57,39 @@ BOT_OPEN_ID: str = os.getenv("FEISHU_HAPPY_BOT_OPEN_ID", "")
 
 # ── 待处理图片（等用户补充问题）────────────────────────────────────────────────
 # key 用 (chat_id, sender_id)：群里每个人独立缓存，避免互相串图
-_pending_images: dict[tuple[str, str], bytes] = {}
+# value 升级为 list[bytes] 支持多图；_pending_images_at 记录写入时间用于 TTL/LRU
+_pending_images: dict[tuple[str, str], list[bytes]] = {}
+_pending_images_at: dict[tuple[str, str], float] = {}
+_PENDING_TTL = 300        # 5 min
+_PENDING_MAX = 200        # LRU cap
+
+
+def _pending_put(key: tuple[str, str], chunk: bytes) -> None:
+    """Append a new image bytes for `key`, refresh ts / 追加一张图并刷新时间戳."""
+    _pending_images.setdefault(key, []).append(chunk)
+    _pending_images_at[key] = time.time()
+
+
+def _pending_pop(key: tuple[str, str]) -> list[bytes]:
+    """Pop everything pending under `key` / 取走该 key 下全部图片."""
+    _pending_images_at.pop(key, None)
+    return _pending_images.pop(key, [])
+
+
+def _cleanup_pending() -> None:
+    """Drop expired entries; if still over cap evict oldest by ts / 清过期 + LRU 淘汰."""
+    now = time.time()
+    expired = [k for k, t in _pending_images_at.items() if now - t > _PENDING_TTL]
+    for k in expired:
+        _pending_images.pop(k, None)
+        _pending_images_at.pop(k, None)
+    if len(_pending_images_at) > _PENDING_MAX:
+        # sort by ts asc, drop oldest until under cap
+        for k, _ in sorted(_pending_images_at.items(), key=lambda kv: kv[1])[
+            : len(_pending_images_at) - _PENDING_MAX
+        ]:
+            _pending_images.pop(k, None)
+            _pending_images_at.pop(k, None)
 
 # ── 去重 ─────────────────────────────────────────────────────────────────────
 _processed: set[str] = set()
