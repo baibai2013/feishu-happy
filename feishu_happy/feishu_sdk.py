@@ -397,9 +397,21 @@ def upload_image(client: lark.Client, image_path: str) -> str | None:
 
 
 def send_image_file(client: lark.Client, chat_id: str, image_path: str) -> None:
+    """Fire-and-forget image send used by the auto-outbox / 自动出箱用的图片发送.
+
+    Wraps send_image_msg so the existing call sites don't need to care about
+    the bool return value.
+    包一层让旧调用方继续无视返回值."""
+    send_image_msg(client, chat_id, image_path)
+
+
+def send_image_msg(client: lark.Client, chat_id: str, image_path: str) -> bool:
+    """Upload + send msg_type=image. Returns True only when both steps succeed.
+
+    上传 + 发 image 消息;两步都成功才返回 True.MCP 工具用此返回值生成 ok / ERROR."""
     image_key = upload_image(client, image_path)
     if not image_key:
-        return
+        return False
     body = (
         CreateMessageRequestBody.builder()
         .receive_id(chat_id)
@@ -416,6 +428,8 @@ def send_image_file(client: lark.Client, chat_id: str, image_path: str) -> None:
     resp = client.im.v1.message.create(req)
     if not resp.success():
         log.error("send_image failed: %s %s", resp.code, resp.msg)
+        return False
+    return True
 
 
 def add_reaction(client: lark.Client, message_id: str, emoji_type: str = "THUMBSUP") -> None:

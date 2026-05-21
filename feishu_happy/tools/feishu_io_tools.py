@@ -90,9 +90,65 @@ async def handle_send_file(client, chat_id: str, args: dict) -> str:
     return "ok"
 
 
+# ── feishu_send_image ─────────────────────────────────────────────────────────
+
+# Image-only allowlist: feishu_send_image is meant for screenshots and chart
+# exports; arbitrary "stream" formats go through feishu_send_file instead.
+# 图片消息的白名单严格限制在常见图片后缀.
+SEND_IMAGE_ALLOWED_EXTS: frozenset[str] = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",
+})
+
+# Feishu IM image cap is 10 MiB. Beyond that the upload silently 400s.
+# 飞书图片消息上限 10 MiB.
+_SEND_IMAGE_MAX = 10 * 1024 * 1024
+
+
+def _validate_send_image_path(path_str: str) -> tuple[Path | None, str | None]:
+    """Validate a path for feishu_send_image / 图片路径校验.
+
+    Returns (Path, None) on success, (None, error_message) on failure.
+    校验:绝对路径 → 是文件 → 后缀 ∈ 图片白名单 → 非空 → ≤10MiB.
+    """
+    if not path_str:
+        return None, "path is empty"
+    p = Path(path_str)
+    if not p.is_absolute():
+        return None, f"path must be absolute: {path_str}"
+    if not p.is_file():
+        return None, f"not a regular file: {path_str}"
+    ext = p.suffix.lower()
+    if ext not in SEND_IMAGE_ALLOWED_EXTS:
+        return None, f"extension {ext!r} is not on the image allowlist"
+    size = p.stat().st_size
+    if size <= 0:
+        return None, f"file is empty: {path_str}"
+    if size > _SEND_IMAGE_MAX:
+        mb = size / (1024 * 1024)
+        return None, f"image is {mb:.1f} MiB, over the 10MB feishu cap"
+    return p, None
+
+
 async def handle_send_image(client, chat_id: str, args: dict) -> str:
-    """Will: upload + post an image message to chat_id / 任务 8."""
-    raise NotImplementedError("feishu_send_image: implemented in task 8")
+    """Validate args and forward to feishu_sdk.send_image_msg / 校验后转发 SDK.
+
+    args:
+      path: absolute path to a .png/.jpg/.jpeg/.gif/.webp/.bmp file
+    Returns "ok" on success, "ERROR: ..." on validation or SDK failure.
+    """
+    path_str = (args or {}).get("path", "")
+    p, err = _validate_send_image_path(path_str)
+    if err is not None or p is None:
+        return f"ERROR: {err}"
+    try:
+        ok = await asyncio.to_thread(
+            feishu_sdk.send_image_msg, client, chat_id, str(p),
+        )
+    except Exception as exc:
+        return f"ERROR: feishu SDK raised: {exc}"
+    if not ok:
+        return "ERROR: feishu API rejected the upload"
+    return "ok"
 
 
 async def handle_list_inbox(client, chat_id: str, args: dict) -> str:
@@ -122,6 +178,25 @@ TOOL_DEFS: list[Tool] = [
                 "caption": {
                     "type": "string",
                     "description": "Optional caption shown alongside the file.",
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    ),
+    Tool(
+        name="feishu_send_image",
+        description=(
+            "Send a local image (png/jpg/jpeg/gif/webp/bmp, ≤10 MiB) to the "
+            "current Feishu chat. Path must be absolute and the file non-empty. "
+            "向当前飞书会话发送本地图片,需绝对路径、白名单后缀、非空且不超过 10MiB."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Absolute path of the image to send.",
                 },
             },
             "required": ["path"],
