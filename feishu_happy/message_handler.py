@@ -401,17 +401,11 @@ async def handle_message(
     client: lark.Client,
     chat_id: str,
     text: str,
-    image_bytes: bytes | None = None,
     image_bytes_list: list[bytes] | None = None,
     sender_id: str = "",
     message_id: str = "",
     parent_id: str = "",
 ):
-    # MVP-1 Task 3 兼容垫片:接受 image_bytes_list 并退化成单张
-    # (Task 5/6 才真正多图);同时给出的两个参数取 list 优先
-    # Compatibility shim: prefer image_bytes_list if provided, fall back to image_bytes
-    if image_bytes_list:
-        image_bytes = image_bytes_list[0]
     if ALLOWED_USER_IDS and sender_id not in ALLOWED_USER_IDS:
         log.warning("非白名单用户: %s", sender_id)
         return
@@ -578,10 +572,13 @@ async def handle_message(
                 last_patch[0] = now
                 await _do_patch()
 
-        # 准备图片
-        image_paths = []
-        if image_bytes:
-            image_paths.append(save_temp_image(compress_image(image_bytes)))
+        # 准备图片:多张依次压缩 + 落盘成临时文件,路径 list 透传给 runner
+        image_paths: list[str] = []
+        for blob in (image_bytes_list or []):
+            try:
+                image_paths.append(save_temp_image(compress_image(blob)))
+            except Exception as exc:
+                log.warning("compress/save image failed, skipped: %s", exc)
 
         spinner_task = asyncio.create_task(_spinner_tick())
         new_session_id: str | None = None
