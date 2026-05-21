@@ -402,10 +402,16 @@ async def handle_message(
     chat_id: str,
     text: str,
     image_bytes: bytes | None = None,
+    image_bytes_list: list[bytes] | None = None,
     sender_id: str = "",
     message_id: str = "",
     parent_id: str = "",
 ):
+    # MVP-1 Task 3 兼容垫片:接受 image_bytes_list 并退化成单张
+    # (Task 5/6 才真正多图);同时给出的两个参数取 list 优先
+    # Compatibility shim: prefer image_bytes_list if provided, fall back to image_bytes
+    if image_bytes_list:
+        image_bytes = image_bytes_list[0]
     if ALLOWED_USER_IDS and sender_id not in ALLOWED_USER_IDS:
         log.warning("非白名单用户: %s", sender_id)
         return

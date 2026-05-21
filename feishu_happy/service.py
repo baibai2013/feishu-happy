@@ -194,6 +194,40 @@ def _extract_card_text(content) -> str:
     return "\n".join(parts)[:2000]
 
 
+def _collect_post(client, message_id: str, content: dict) -> tuple[list[str], list[bytes], list[str]]:
+    """Walk a post message body and return (texts, image_bytes_list, quote_parts).
+
+    飞书 post.content 是 paragraphs[paragraphs[element]] 的二维结构.
+    img/quote 都按出现顺序枚举,不再"只挑第一张"——MVP-1 §4.2.1 多图支持.
+    """
+    texts: list[str] = []
+    imgs: list[bytes] = []
+    quotes: list[str] = []
+    for para in (content.get("content") or []):
+        for elem in para:
+            if not isinstance(elem, dict):
+                continue
+            tag = elem.get("tag")
+            if tag == "text":
+                texts.append(elem.get("text", ""))
+            elif tag == "img":
+                image_key = elem.get("image_key", "")
+                if image_key:
+                    b64, _ = download_image(client, message_id, image_key)
+                    if b64:
+                        imgs.append(base64.b64decode(b64))
+            elif tag == "quote":
+                q = elem.get("content", "") or elem.get("text", "")
+                if not q and isinstance(elem.get("elements"), list):
+                    q = "".join(
+                        e.get("text", "") for e in elem["elements"]
+                        if isinstance(e, dict) and e.get("tag") == "text"
+                    )
+                if q:
+                    quotes.append(str(q).strip())
+    return texts, imgs, quotes
+
+
 def _fetch_parent_text(parent_id: str) -> str:
     """获取父消息文本用于引用上下文。
 
@@ -310,9 +344,12 @@ def _on_message_inner(data: P2ImMessageReceiveV1) -> None:
         msg_type, msg.chat_type, chat_id, sender_id,
     )
 
+    # 入口先清一下过期 pending,顺便把 LRU 控制在上限以内
+    _cleanup_pending()
+
     # 提取文本
     text = ""
-    image_bytes = None
+    image_bytes_list: list[bytes] = []
 
     pending_key = (chat_id, sender_id)
 
@@ -332,12 +369,13 @@ def _on_message_inner(data: P2ImMessageReceiveV1) -> None:
             if image_key:
                 b64, _ = download_image(_client, message_id, image_key)
                 if b64:
-                    image_bytes = base64.b64decode(b64)
+                    image_bytes_list.append(base64.b64decode(b64))
         except Exception as exc:
             log.warning("图片处理失败: %s", exc)
             return
-        if image_bytes:
-            _pending_images[pending_key] = image_bytes
+        if image_bytes_list:
+            for b in image_bytes_list:
+                _pending_put(pending_key, b)
             reply_rich_card(_client, message_id, "📷 已收到图片", "请问您有什么问题？", "blue")
             return
 
@@ -345,33 +383,13 @@ def _on_message_inner(data: P2ImMessageReceiveV1) -> None:
         # 富文本消息（可能包含图片+文字+引用块）
         try:
             content = json.loads(msg.content)
-            paragraphs = content.get("content", [])
-            texts = []
-            quote_parts: list[str] = []
-            for para in paragraphs:
-                for elem in para:
-                    if elem.get("tag") == "text":
-                        texts.append(elem.get("text", ""))
-                    elif elem.get("tag") == "img":
-                        image_key = elem.get("image_key", "")
-                        if image_key and not image_bytes:
-                            b64, _ = download_image(_client, message_id, image_key)
-                            if b64:
-                                image_bytes = base64.b64decode(b64)
-                    elif elem.get("tag") == "quote":
-                        # quote 元素：content 字符串 或 嵌套 elements
-                        q = elem.get("content", "") or elem.get("text", "")
-                        if not q and isinstance(elem.get("elements"), list):
-                            q = "".join(
-                                e.get("text", "") for e in elem["elements"]
-                                if isinstance(e, dict) and e.get("tag") == "text"
-                            )
-                        if q:
-                            quote_parts.append(str(q).strip())
+            texts, post_imgs, quote_parts = _collect_post(_client, message_id, content)
+            image_bytes_list.extend(post_imgs)
             text = _strip_mentions("".join(texts).strip(), msg)
-            if not text and image_bytes:
+            if not text and image_bytes_list:
                 # post 有图无文字：同纯图片处理，等用户补充问题
-                _pending_images[pending_key] = image_bytes
+                for b in image_bytes_list:
+                    _pending_put(pending_key, b)
                 reply_rich_card(_client, message_id, "📷 已收到图片", "请问您有什么问题？", "blue")
                 return
             # 命令（/cmd）不挂引用上下文，避免 message_handler 的 startswith("/") 判定被 [引用内容] 前缀绕过
@@ -392,20 +410,20 @@ def _on_message_inner(data: P2ImMessageReceiveV1) -> None:
         if parent_text:
             text = f"[引用内容]\n{parent_text}\n---\n{text}" if text else parent_text
 
-    if not text and not image_bytes:
+    if not text and not image_bytes_list:
         return
 
     # 有文字时，检查是否有待处理的图片并附上
-    if text and not image_bytes and pending_key in _pending_images:
-        image_bytes = _pending_images.pop(pending_key)
-        log.info("附加待处理图片: %s", pending_key)
+    if text and not image_bytes_list and pending_key in _pending_images:
+        image_bytes_list = _pending_pop(pending_key)
+        log.info("附加待处理图片: %s n=%d", pending_key, len(image_bytes_list))
 
     # 提交到异步事件循环执行
     loop = _get_loop()
     asyncio.run_coroutine_threadsafe(
         handle_message(
             _client, chat_id, text,
-            image_bytes=image_bytes,
+            image_bytes_list=image_bytes_list,
             sender_id=sender_id,
             message_id=message_id,
             parent_id=parent_id,
