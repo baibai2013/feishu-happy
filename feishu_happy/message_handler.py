@@ -629,6 +629,7 @@ async def handle_message(
                     cwd=thread.cwd,
                     session_id=thread.session_id,
                     image_paths=image_paths,
+                    chat_id=chat_id,
                     on_tool_start=on_tool_start,
                     on_tool_result=on_tool_result,
                     on_text=on_text,

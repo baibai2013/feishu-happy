@@ -597,6 +597,9 @@ def start(cfg: Config) -> None:
         default_cwd=cfg.runtime.default_cwd,
         allowed_cwd_prefix=cfg.runtime.allowed_cwd_prefix,
         max_timeout=cfg.runtime.max_timeout,
+        app_id=cfg.feishu.app_id,
+        app_secret=cfg.feishu.app_secret,
+        mcp_enabled=cfg.mcp.enabled,
     )
     thread_router.configure(
         default_cwd=cfg.runtime.default_cwd,

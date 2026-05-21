@@ -23,6 +23,23 @@ ALLOWED_CWD_PREFIX = ""  # 空 = 不限制
 CLAUDE_BIN = "claude"
 MAX_TIMEOUT = 600
 
+# MCP wiring (Task 10) — credentials & enable flag injected at service.start().
+# Default disabled so test/CLI callers that build a runner without configure()
+# never accidentally spawn claude with empty FEISHU_HAPPY_* env vars.
+# MCP 注入相关:默认关闭,避免无凭据时误用空 env 启动 mcp_server.
+APP_ID: str | None = None
+APP_SECRET: str | None = None
+MCP_ENABLED: bool = False
+
+# Tool names exposed by feishu_happy.mcp_server. Pinned here so the
+# --allowedTools value is single-sourced and easy to extend later.
+# mcp_server 暴露的三个工具名,集中在此便于扩展.
+_MCP_TOOL_NAMES: tuple[str, ...] = (
+    "mcp__feishu-happy__feishu_send_file",
+    "mcp__feishu-happy__feishu_send_image",
+    "mcp__feishu-happy__feishu_list_inbox",
+)
+
 
 def configure(
     *,
@@ -30,16 +47,34 @@ def configure(
     default_cwd: str,
     allowed_cwd_prefix: str,
     max_timeout: int,
+    app_id: str | None = None,
+    app_secret: str | None = None,
+    mcp_enabled: bool | None = None,
 ) -> None:
-    """由 service 启动时注入配置值；调一次就够。"""
+    """由 service 启动时注入配置值；调一次就够。
+
+    新增三个 MCP 相关参数都是可选,旧调用方不传也能继续工作:
+      app_id / app_secret: 透传给子进程作为 FEISHU_HAPPY_APP_ID/SECRET
+      mcp_enabled:        总开关,关闭后 run() 不写 mcp config / 不挂 --allowedTools
+                          未显式传值时,只有 app_id/secret 都非空才启用,避免误启用.
+    """
     global DEFAULT_CWD, ALLOWED_CWD_PREFIX, CLAUDE_BIN, MAX_TIMEOUT
+    global APP_ID, APP_SECRET, MCP_ENABLED
     DEFAULT_CWD = default_cwd
     ALLOWED_CWD_PREFIX = allowed_cwd_prefix
     CLAUDE_BIN = claude_bin
     MAX_TIMEOUT = max_timeout
+    APP_ID = app_id
+    APP_SECRET = app_secret
+    if mcp_enabled is None:
+        # Auto-derive: only on when both creds are present.
+        # 自动推断:凭据齐全才默认启用.
+        MCP_ENABLED = bool(app_id and app_secret)
+    else:
+        MCP_ENABLED = bool(mcp_enabled)
     log.info(
-        "runner configured: bin=%s default_cwd=%s allowed_prefix=%r max_timeout=%d",
-        CLAUDE_BIN, DEFAULT_CWD, ALLOWED_CWD_PREFIX, MAX_TIMEOUT,
+        "runner configured: bin=%s default_cwd=%s allowed_prefix=%r max_timeout=%d mcp=%s",
+        CLAUDE_BIN, DEFAULT_CWD, ALLOWED_CWD_PREFIX, MAX_TIMEOUT, MCP_ENABLED,
     )
 
 # 工具图标映射
@@ -122,6 +157,7 @@ class ClaudeRunner:
         cwd: str,
         session_id: str | None = None,
         image_paths: list[str] | None = None,
+        chat_id: str | None = None,
         on_chunk: callable = None,
         on_tool_start: callable = None,
         on_tool_result: callable = None,
@@ -134,6 +170,7 @@ class ClaudeRunner:
         参数：
           cwd:        本次运行的工作目录
           session_id: 如有则 --resume 复用上下文
+          chat_id:    当前飞书会话 id;非空 + MCP_ENABLED 时挂载 feishu-happy MCP server
 
         返回 (最终文本, 工具调用日志, 新 session_id)。
         新 session_id 由调用方写回 Thread。
@@ -147,6 +184,36 @@ class ClaudeRunner:
         if session_id:
             cmd.extend(["--resume", session_id])
 
+        # ── MCP wiring (Task 10) ──────────────────────────────────────────────
+        # Only attach MCP if globally enabled AND we have a chat to scope to.
+        # 仅在全局开启且有 chat 上下文时挂 MCP.临时文件路径放进 finally 清理.
+        mcp_cfg_path: str | None = None
+        spawn_env: dict[str, str] | None = None
+        if MCP_ENABLED and chat_id and APP_ID and APP_SECRET:
+            from feishu_happy import mcp_server  # late import: avoid cycle
+            mcp_cfg = mcp_server.build_mcp_config_dict()
+            fd, mcp_cfg_path = tempfile.mkstemp(
+                prefix="feishu_happy_mcp_", suffix=".json",
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(mcp_cfg, fh)
+            except Exception:
+                # If we couldn't write it, drop the file & fall through MCP-less.
+                # 写入失败就清理临时文件、当作未开启 MCP.
+                try:
+                    os.unlink(mcp_cfg_path)
+                except OSError:
+                    pass
+                mcp_cfg_path = None
+            if mcp_cfg_path:
+                cmd.extend(["--mcp-config", mcp_cfg_path,
+                            "--allowedTools", ",".join(_MCP_TOOL_NAMES)])
+                spawn_env = os.environ.copy()
+                spawn_env["FEISHU_HAPPY_APP_ID"] = APP_ID
+                spawn_env["FEISHU_HAPPY_APP_SECRET"] = APP_SECRET
+                spawn_env["FEISHU_HAPPY_CHAT_ID"] = chat_id
+
         # 图片：告知 Claude 文件路径，由其 Read 工具读取（支持多模态）
         if image_paths:
             paths_str = "\n".join(f"- {p}" for p in image_paths)
@@ -158,13 +225,15 @@ class ClaudeRunner:
 
         # limit=4MB：claude 的 system init 行包含所有 slash_commands，远超默认 64KB
         _limit = 4 * 1024 * 1024
-        self._process = await asyncio.create_subprocess_exec(
-            *cmd,
+        spawn_kwargs: dict = dict(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
             limit=_limit,
         )
+        if spawn_env is not None:
+            spawn_kwargs["env"] = spawn_env
+        self._process = await asyncio.create_subprocess_exec(*cmd, **spawn_kwargs)
 
         accumulated: list[str] = []        # 所有 text block 增量累加
         thinking_buf: list[str] = []       # 当前 thinking block 增量累加（每块清零）
@@ -295,6 +364,12 @@ class ClaudeRunner:
 
         finally:
             self._process = None
+            # Drop the per-run MCP config tmpfile / 清理本次 run 的临时 mcp 配置
+            if mcp_cfg_path:
+                try:
+                    os.unlink(mcp_cfg_path)
+                except OSError:
+                    pass
 
         # 最后一个工具完成
         if current_tool:
