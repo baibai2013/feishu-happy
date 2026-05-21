@@ -292,6 +292,54 @@ def _fetch_parent_text(parent_id: str) -> str:
     return text
 
 
+def _fetch_parent_files(parent_id: str) -> list[dict]:
+    """Return file metas (file_key/file_name/file_size) referenced by a parent message.
+
+    Walks parent message body and extracts file elements:
+    - mtype == "file": {file_key, file_name, file_size} as single-element list
+    - mtype == "post": iterate `content` paragraphs picking tag == "file"
+    - Other mtypes / SDK errors / parse failures: []
+
+    遍历父消息正文,挑出所有 file 元素返回 meta 列表;非 file/post 的父类型或异常一律返回 [].
+    """
+    if not parent_id or _client is None:
+        return []
+    try:
+        from lark_oapi.api.im.v1 import GetMessageRequest
+        req = GetMessageRequest.builder().message_id(parent_id).build()
+        resp = _client.im.v1.message.get(req)
+        if not resp.success() or not resp.data or not resp.data.items:
+            return []
+        m = resp.data.items[0]
+        mtype = getattr(m, "msg_type", None) or getattr(m, "message_type", None)
+        raw = m.body.content if getattr(m, "body", None) else "{}"
+        try:
+            content = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            return []
+        if mtype == "file" and isinstance(content, dict):
+            return [{
+                "file_key": content.get("file_key", ""),
+                "file_name": content.get("file_name", "") or "unnamed",
+                "file_size": content.get("file_size", 0),
+            }]
+        if mtype == "post" and isinstance(content, dict):
+            metas: list[dict] = []
+            for para in (content.get("content") or []):
+                for elem in para:
+                    if isinstance(elem, dict) and elem.get("tag") == "file":
+                        metas.append({
+                            "file_key": elem.get("file_key", ""),
+                            "file_name": elem.get("file_name", "") or "unnamed",
+                            "file_size": elem.get("file_size", 0),
+                        })
+            return metas
+        return []
+    except Exception as exc:
+        log.warning("fetch_parent_files error: %s", exc)
+        return []
+
+
 # ── 文件附件落盘 ─────────────────────────────────────────────────────────────
 
 def _ingest_metas(client, message_id: str, chat_id: str,
@@ -488,6 +536,18 @@ def _on_message_inner(data: P2ImMessageReceiveV1) -> None:
         if parent_imgs:
             # 父图放最前,保持"先看到父消息内容,再看到当前补充"的视觉顺序
             image_bytes_list = parent_imgs + image_bytes_list
+
+    # 父消息中的 file 元素也跟着落盘 — 命令跳过
+    # ingest file elements from the parent message too — commands skip
+    if parent_id and not text.startswith("/"):
+        parent_metas = _fetch_parent_files(parent_id)
+        if parent_metas:
+            prompt_extra, parent_file_paths = _ingest_metas(
+                _client, parent_id, chat_id, parent_metas,
+            )
+            if parent_file_paths:
+                text = f"{text}\n\n{prompt_extra}" if text else prompt_extra
+                file_paths.extend(parent_file_paths)
 
     if not text and not image_bytes_list:
         return
