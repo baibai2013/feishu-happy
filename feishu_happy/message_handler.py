@@ -423,6 +423,7 @@ async def handle_message(
     parent_id: str = "",
     file_paths: list[Path] | None = None,
 ):
+    file_paths = file_paths or []
     if ALLOWED_USER_IDS and sender_id not in ALLOWED_USER_IDS:
         log.warning("非白名单用户: %s", sender_id)
         return
@@ -602,6 +603,23 @@ async def handle_message(
 
         spinner_task = asyncio.create_task(_spinner_tick())
         new_session_id: str | None = None
+
+        # 把 file_paths 注入到 prompt:让 Claude 用 Read 工具读绝对路径
+        # inject file_paths into prompt: tell Claude to Read these abs paths
+        if file_paths:
+            paths_str = "\n".join(f"- {p}" for p in file_paths)
+            if text:
+                text = (
+                    f"用户上传/引用了以下文件,请用 Read 工具读取这些绝对路径再回答:\n"
+                    f"{paths_str}\n\n"
+                    f"用户消息:\n{text}"
+                )
+            else:
+                text = (
+                    f"用户上传了以下文件,请用 Read 工具读取这些绝对路径并总结内容:\n"
+                    f"{paths_str}"
+                )
+
         try:
             async with router.global_sema:
                 result, _, new_session_id = await thread.get_runner().run(
