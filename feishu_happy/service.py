@@ -20,7 +20,7 @@ from lark_oapi.api.im.v1.model.p2_im_message_receive_v1 import P2ImMessageReceiv
 
 from feishu_happy import claude_runner, thread_router
 from feishu_happy.config import Config
-from feishu_happy.message_handler import handle_message, set_allowed_users
+from feishu_happy.message_handler import handle_message, set_allowed_users, set_outbox_config
 from feishu_happy.feishu_sdk import download_image, reply_rich_card, send_rich_card
 
 log = logging.getLogger("feishu_happy.service")
@@ -473,6 +473,7 @@ def start(cfg: Config) -> None:
         max_concurrency=cfg.runtime.global_concurrency,
     )
     set_allowed_users(cfg.access.allowed_user_ids)
+    set_outbox_config(cfg.outbox)
 
     # 2. 构建飞书 client
     _client = _make_client()

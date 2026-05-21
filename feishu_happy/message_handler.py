@@ -23,17 +23,33 @@ from lark_oapi.api.im.v1 import (
     ReplyMessageRequestBody,
 )
 
-from feishu_happy.feishu_sdk import build_card_json, send_rich_card
+from feishu_happy.feishu_sdk import build_card_json, send_rich_card, send_image_file
 from feishu_happy.claude_runner import (
     compress_image,
     save_temp_image,
 )
 from feishu_happy.thread_router import Thread, get_router
 from feishu_happy import commands as cc_commands
+from feishu_happy import outbox_relay
+from feishu_happy.config import OutboxConfig
 
 log = logging.getLogger("feishu_happy.handler")
 
 ALLOWED_USER_IDS: set[str] = set()
+
+# Injected by service.start(); module-level so tests can monkeypatch
+# 由 service.start() 注入,模块级以便测试 monkeypatch
+_OUTBOX_CONFIG: OutboxConfig = OutboxConfig()
+
+
+def set_outbox_config(cfg: OutboxConfig) -> None:
+    """service.start() 注入运行时 outbox 设置."""
+    global _OUTBOX_CONFIG
+    _OUTBOX_CONFIG = cfg
+
+
+def get_outbox_config() -> OutboxConfig:
+    return _OUTBOX_CONFIG
 
 MAX_CARD_LEN = 3500
 MAX_DIFF_LINES = 50
@@ -572,6 +588,9 @@ async def handle_message(
                 last_patch[0] = now
                 await _do_patch()
 
+        # session 开始前的 wall clock,用作 outbox 扫描 cutoff —— 只挑 Claude run 期间新写入的图
+        before_ts = time.time()
+
         # 准备图片:多张依次压缩 + 落盘成临时文件,路径 list 透传给 runner
         image_paths: list[str] = []
         for blob in (image_bytes_list or []):
@@ -612,6 +631,25 @@ async def handle_message(
 
         # 写回 session_id 并落盘
         router.touch(thread, new_session_id)
+
+        # 自动 outbox:扫 thread.cwd 在 Claude run 期间新写入的图,逐张回发
+        outbox_cfg = get_outbox_config()
+        if outbox_cfg.auto_send_images:
+            try:
+                new_imgs = outbox_relay.scan_new_images(
+                    thread.cwd,
+                    before_ts,
+                    max_n=outbox_cfg.max_images_per_session,
+                    exclude_exts=outbox_cfg.exclude_exts,
+                )
+                for img in new_imgs:
+                    try:
+                        await asyncio.to_thread(send_image_file, client, chat_id, str(img))
+                        log.info("outbox: sent %s", img)
+                    except Exception as exc:
+                        log.warning("outbox: send %s failed: %s", img, exc)
+            except Exception as exc:
+                log.warning("outbox: scan failed in %s: %s", thread.cwd, exc)
 
         # 进度卡：移除末尾的 🤔/💬 行，只保留工具步骤
         while steps and (steps[-1].startswith("💬") or steps[-1].startswith("🤔")):
