@@ -228,28 +228,27 @@ def _collect_post(client, message_id: str, content: dict) -> tuple[list[str], li
     return texts, imgs, quotes
 
 
-def _fetch_parent_text(parent_id: str) -> str:
-    """获取父消息文本用于引用上下文。
+def _fetch_parent_payload(parent_id: str) -> tuple[str, list[bytes]]:
+    """Return (text, image_bytes_list) for a parent message.
 
-    优先查本地自发卡片缓存（飞书 GetMessage 对 interactive 只返回 title，
-    拿不到正文）；命中失败再降级到 API。
+    image / post-with-img / interactive 三种都归一到 (text, imgs):
+    - text:        (content.text, [])
+    - image:       ("", [bytes])
+    - post:        (text 拼接, [imgs..])
+    - interactive: (cached or 提取文本, [])  # 卡片正文优先走本地缓存
     """
     if not parent_id:
-        return ""
-
+        return "", []
     from feishu_happy.message_handler import lookup_card
     cached = lookup_card(parent_id)
-    if cached:
-        log.info("fetch_parent_text: source=cache id=%s len=%d", parent_id, len(cached))
-        return cached[:2000]
-
     try:
         from lark_oapi.api.im.v1 import GetMessageRequest
         req = GetMessageRequest.builder().message_id(parent_id).build()
         resp = _client.im.v1.message.get(req)
         if not resp.success() or not resp.data or not resp.data.items:
-            log.warning("fetch_parent_text failed: id=%s code=%s", parent_id, resp.code)
-            return ""
+            log.warning("fetch_parent_payload failed: id=%s code=%s",
+                        parent_id, getattr(resp, "code", "?"))
+            return (cached or "")[:2000], []
         m = resp.data.items[0]
         mtype = getattr(m, "msg_type", None) or getattr(m, "message_type", None)
         raw = m.body.content if getattr(m, "body", None) else "{}"
@@ -257,24 +256,31 @@ def _fetch_parent_text(parent_id: str) -> str:
             content = json.loads(raw) if isinstance(raw, str) else raw
         except Exception:
             content = {}
-        log.info("fetch_parent_text: source=api id=%s mtype=%s", parent_id, mtype)
-        if mtype == "text":
-            if isinstance(content, dict):
-                return content.get("text", "").strip()
-        elif mtype == "post":
-            texts = []
+        log.info("fetch_parent_payload: id=%s mtype=%s", parent_id, mtype)
+        if mtype == "text" and isinstance(content, dict):
+            return content.get("text", "").strip(), []
+        if mtype == "image" and isinstance(content, dict):
+            image_key = content.get("image_key", "")
+            if not image_key:
+                return "", []
+            b64, _ = download_image(_client, parent_id, image_key)
+            return "", ([base64.b64decode(b64)] if b64 else [])
+        if mtype == "post":
             data = content if isinstance(content, dict) else {}
-            for para in data.get("content", []):
-                for elem in para:
-                    if isinstance(elem, dict) and elem.get("tag") == "text":
-                        texts.append(elem.get("text", ""))
-            return "".join(texts).strip()[:2000]
-        elif mtype == "interactive":
-            return _extract_card_text(content)
-        return ""
+            texts, imgs, _quotes = _collect_post(_client, parent_id, data)
+            return "".join(texts).strip()[:2000], imgs
+        if mtype == "interactive":
+            return (cached or _extract_card_text(content))[:2000], []
+        return cached or "", []
     except Exception as exc:
-        log.warning("fetch_parent_text error: %s", exc)
-        return ""
+        log.warning("fetch_parent_payload error: %s", exc)
+        return cached or "", []
+
+
+def _fetch_parent_text(parent_id: str) -> str:
+    """Backward-compatible thin wrapper / 兼容旧调用,只取 text."""
+    text, _imgs = _fetch_parent_payload(parent_id)
+    return text
 
 
 # ── 消息事件处理 ─────────────────────────────────────────────────────────────
@@ -406,9 +412,12 @@ def _on_message_inner(data: P2ImMessageReceiveV1) -> None:
     # 命令（/cmd）跳过：保持以 "/" 开头让 message_handler 走命令分支
     parent_id = getattr(msg, "parent_id", None) or ""
     if parent_id and not text.startswith("[引用内容]") and not text.startswith("/"):
-        parent_text = _fetch_parent_text(parent_id)
+        parent_text, parent_imgs = _fetch_parent_payload(parent_id)
         if parent_text:
             text = f"[引用内容]\n{parent_text}\n---\n{text}" if text else parent_text
+        if parent_imgs:
+            # 父图放最前,保持"先看到父消息内容,再看到当前补充"的视觉顺序
+            image_bytes_list = parent_imgs + image_bytes_list
 
     if not text and not image_bytes_list:
         return
