@@ -113,6 +113,7 @@ def _dedup(message_id: str) -> bool:
 # ── 飞书客户端 ───────────────────────────────────────────────────────────────
 # 延迟初始化：start() 注入凭证后才能 build；否则构造出来的 client 会用空凭证
 _client: lark.Client | None = None
+_gc_task = None  # concurrent.futures.Future from run_coroutine_threadsafe / 后台 GC handle
 
 
 def _make_client() -> lark.Client:
@@ -605,8 +606,22 @@ def start(cfg: Config) -> None:
     set_allowed_users(cfg.access.allowed_user_ids)
     set_outbox_config(cfg.outbox)
 
+    inbox_store.configure(
+        root=Path(cfg.inbox.root).expanduser(),
+        inline_text_limit_kb=cfg.inbox.inline_text_limit_kb,
+        gc_max_age_days=cfg.inbox.gc_max_age_days,
+        gc_max_total_gb=cfg.inbox.gc_max_total_gb,
+    )
+
     # 2. 构建飞书 client
     _client = _make_client()
+
+    # 2.5 启动 inbox GC 后台 task
+    # background inbox GC task — survives service lifetime via singleton lock.
+    global _gc_task
+    loop = _get_loop()
+    _gc_task = asyncio.run_coroutine_threadsafe(inbox_store.gc_loop(), loop)
+    log.info("inbox GC task scheduled (root=%s)", inbox_store.INBOX_ROOT)
 
     # 3. 单实例锁
     _acquire_singleton()
@@ -635,4 +650,9 @@ def start(cfg: Config) -> None:
         log.info("等待飞书消息…")
         cli.start()  # 阻塞
     finally:
+        if _gc_task is not None:
+            try:
+                _gc_task.cancel()
+            except Exception:
+                pass
         _release_singleton()
