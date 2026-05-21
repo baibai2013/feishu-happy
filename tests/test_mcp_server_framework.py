@@ -79,15 +79,14 @@ def test_tool_defs_is_list():
 
 
 def test_handler_stubs_raise_not_implemented():
-    """All three handler stubs raise NotImplementedError until tasks 7-9 fill them.
+    """Pending handlers (image/inbox) still raise NotImplementedError.
 
-    三个 handler 占位都抛 NotImplementedError,等任务 7-9 实现."""
+    send_file 已在任务 7 实现,这里只盯尚未实现的两个占位."""
     import asyncio
 
     from feishu_happy.tools import feishu_io_tools
 
-    for fn in (feishu_io_tools.handle_send_file,
-               feishu_io_tools.handle_send_image,
+    for fn in (feishu_io_tools.handle_send_image,
                feishu_io_tools.handle_list_inbox):
         with pytest.raises(NotImplementedError):
             asyncio.run(fn(None, "chat", {}))
