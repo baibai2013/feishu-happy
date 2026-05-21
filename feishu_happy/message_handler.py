@@ -23,7 +23,9 @@ from lark_oapi.api.im.v1 import (
     ReplyMessageRequestBody,
 )
 
-from feishu_happy.feishu_sdk import build_card_json, send_rich_card, send_image_file
+from feishu_happy.feishu_sdk import (
+    build_card_json, send_rich_card, send_image_file, send_file_msg,
+)
 from feishu_happy.claude_runner import (
     compress_image,
     save_temp_image,
@@ -669,6 +671,30 @@ async def handle_message(
                         log.warning("outbox: send %s failed: %s", img, exc)
             except Exception as exc:
                 log.warning("outbox: scan failed in %s: %s", thread.cwd, exc)
+
+        # Auto file outbox: scan cwd for non-image files written during this run.
+        # 自动文件回发:扫 cwd 找本次 Claude run 期间生成的非图文件,逐个回发.
+        if outbox_cfg.auto_send_files:
+            try:
+                file_excludes = (
+                    outbox_relay.DEFAULT_IMAGE_EXTS
+                    | outbox_relay.DEFAULT_EXCLUDE_EXTS_EXTRA
+                    | {(e or "").lower() for e in outbox_cfg.exclude_exts}
+                )
+                new_files = outbox_relay.scan_new_files(
+                    thread.cwd,
+                    before_ts,
+                    exclude_exts=file_excludes,
+                    max_results=outbox_cfg.max_files_per_session,
+                )
+                for f in new_files:
+                    try:
+                        await asyncio.to_thread(send_file_msg, client, chat_id, str(f))
+                        log.info("outbox: sent file %s", f)
+                    except Exception as exc:
+                        log.warning("outbox: send file %s failed: %s", f, exc)
+            except Exception as exc:
+                log.warning("outbox: file scan failed in %s: %s", thread.cwd, exc)
 
         # 进度卡：移除末尾的 🤔/💬 行，只保留工具步骤
         while steps and (steps[-1].startswith("💬") or steps[-1].startswith("🤔")):
