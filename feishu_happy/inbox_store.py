@@ -59,7 +59,12 @@ def ingest_file(client, message_id: str, chat_id: str,
         return None, ""
 
     save_path = INBOX_ROOT / _short(chat_id) / _short(message_id) / file_name
-    ok = download_file_resource(client, message_id, file_key, save_path)
+    if save_path.exists():
+        # Idempotent: same chat+mid+name already landed → skip network round-trip.
+        # 幂等:相同 chat+mid+name 已落盘,跳过重复下载.
+        ok = True
+    else:
+        ok = download_file_resource(client, message_id, file_key, save_path)
     if not ok:
         return None, ""
 
