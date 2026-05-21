@@ -18,7 +18,7 @@ from pathlib import Path
 import lark_oapi as lark
 from lark_oapi.api.im.v1.model.p2_im_message_receive_v1 import P2ImMessageReceiveV1
 
-from feishu_happy import claude_runner, thread_router
+from feishu_happy import claude_runner, inbox_store, thread_router
 from feishu_happy.config import Config
 from feishu_happy.message_handler import handle_message, set_allowed_users, set_outbox_config
 from feishu_happy.feishu_sdk import download_image, reply_rich_card, send_rich_card
@@ -284,6 +284,43 @@ def _fetch_parent_text(parent_id: str) -> str:
     return text
 
 
+# ── 文件附件落盘 ─────────────────────────────────────────────────────────────
+
+def _ingest_metas(client, message_id: str, chat_id: str,
+                  metas: list[dict]) -> tuple[str, list[Path]]:
+    """Pipe each file_meta through inbox_store.ingest_file.
+
+    把多个 file_meta 全部跑一遍 inbox_store.ingest_file,合并 prompt 片段并返回路径列表.
+    任一 meta 失败 → 整体回退 ("", []) 让上层走 ❌ 卡片.
+    """
+    snippets: list[str] = []
+    paths: list[Path] = []
+    for meta in metas:
+        path, snippet = inbox_store.ingest_file(client, message_id, chat_id, meta)
+        if path is None:
+            return "", []
+        snippets.append(snippet)
+        paths.append(path)
+    return "\n\n".join(snippets), paths
+
+
+def _ingest_files(client, msg, chat_id: str, message_id: str) -> tuple[str, list[Path]]:
+    """Single-file `msg_type == "file"` wrapper around _ingest_metas.
+
+    msg.content JSON 解析出 file_key/file_name/file_size 后调 _ingest_metas.
+    """
+    try:
+        content = json.loads(msg.content)
+    except (json.JSONDecodeError, TypeError):
+        return "", []
+    meta = {
+        "file_key": content.get("file_key", ""),
+        "file_name": content.get("file_name", "") or "unnamed",
+        "file_size": content.get("file_size", 0),
+    }
+    return _ingest_metas(client, message_id, chat_id, [meta])
+
+
 # ── 消息事件处理 ─────────────────────────────────────────────────────────────
 def on_message(data: P2ImMessageReceiveV1) -> None:
     """飞书 WebSocket 消息回调（同步上下文）。"""
@@ -357,6 +394,7 @@ def _on_message_inner(data: P2ImMessageReceiveV1) -> None:
     # 提取文本
     text = ""
     image_bytes_list: list[bytes] = []
+    file_paths: list[Path] = []
 
     pending_key = (chat_id, sender_id)
 
@@ -406,6 +444,16 @@ def _on_message_inner(data: P2ImMessageReceiveV1) -> None:
         except Exception as exc:
             log.warning("富文本处理失败: %s", exc)
             return
+
+    elif msg_type == "file":
+        # 文件消息:落盘 + prompt 片段;失败 → ❌ 卡片不调度
+        prompt_extra, file_paths = _ingest_files(_client, msg, chat_id, message_id)
+        if not file_paths:
+            reply_rich_card(_client, message_id,
+                            "❌ 文件下载失败", "请重发或检查机器人权限。", "red")
+            return
+        text = prompt_extra  # file 消息本身没有用户文字,prompt 片段即正文
+
     else:
         return
 
@@ -447,6 +495,7 @@ def _on_message_inner(data: P2ImMessageReceiveV1) -> None:
             sender_id=sender_id,
             message_id=message_id,
             parent_id=parent_id,
+            file_paths=file_paths,
         ),
         loop,
     )

@@ -421,6 +421,7 @@ async def handle_message(
     sender_id: str = "",
     message_id: str = "",
     parent_id: str = "",
+    file_paths: list[Path] | None = None,
 ):
     if ALLOWED_USER_IDS and sender_id not in ALLOWED_USER_IDS:
         log.warning("非白名单用户: %s", sender_id)
