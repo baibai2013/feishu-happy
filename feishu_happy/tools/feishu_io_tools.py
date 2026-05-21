@@ -151,9 +151,103 @@ async def handle_send_image(client, chat_id: str, args: dict) -> str:
     return "ok"
 
 
+# ── feishu_list_inbox ─────────────────────────────────────────────────────────
+
+# Default and hard cap for the limit argument. Beyond ~50 the JSON payload
+# becomes unwieldy in the model's context window.
+# limit 默认 20,硬上限 50,避免 MCP 返回值占用过大上下文.
+_LIST_INBOX_DEFAULT_LIMIT = 20
+_LIST_INBOX_MAX_LIMIT = 50
+
+
+def _walk_inbox(root: Path, chat_short: str | None) -> list[Path]:
+    """Walk the inbox layout and return every file under it.
+
+    Layout is <root>/<chat_short>/<mid_short>/<name>; pass chat_short to scope
+    to a single chat, or None to walk all chats.
+    目录结构两级,可按 chat_short 限定作用域."""
+    if not root.exists():
+        return []
+    chat_dirs: list[Path] = []
+    if chat_short is not None:
+        target = root / chat_short
+        if target.is_dir():
+            chat_dirs.append(target)
+    else:
+        for d in root.iterdir():
+            if d.is_dir():
+                chat_dirs.append(d)
+    out: list[Path] = []
+    for chat_dir in chat_dirs:
+        for mid_dir in chat_dir.iterdir():
+            if not mid_dir.is_dir():
+                continue
+            for f in mid_dir.iterdir():
+                if f.is_file():
+                    out.append(f)
+    return out
+
+
 async def handle_list_inbox(client, chat_id: str, args: dict) -> str:
-    """Will: list recent files in inbox_store INBOX_ROOT / 任务 9."""
-    raise NotImplementedError("feishu_list_inbox: implemented in task 9")
+    """List recent files landed by inbox_store / 列出收件箱最近的文件.
+
+    args:
+      limit: int, default 20, capped at 50
+      scope: "current" (default) → only this chat's files; "all" → every chat
+    Returns a JSON string {"items": [{name,path,size,mtime,chat_short,mid_short}]}.
+    Failure returns "ERROR: ...".
+    """
+    args = args or {}
+    raw_limit = args.get("limit", _LIST_INBOX_DEFAULT_LIMIT)
+    try:
+        limit = int(raw_limit)
+    except (TypeError, ValueError):
+        return f"ERROR: limit must be an integer, got {raw_limit!r}"
+    if limit <= 0:
+        return f"ERROR: limit must be positive, got {limit}"
+    if limit > _LIST_INBOX_MAX_LIMIT:
+        limit = _LIST_INBOX_MAX_LIMIT
+
+    scope = (args.get("scope") or "current").lower()
+    if scope not in {"current", "all"}:
+        return f"ERROR: scope must be 'current' or 'all', got {scope!r}"
+
+    # Re-read INBOX_ROOT each call so test monkeypatching takes effect.
+    # 每次调用动态读 INBOX_ROOT,让测试 monkeypatch 生效.
+    from feishu_happy import inbox_store
+    root = Path(inbox_store.INBOX_ROOT)
+
+    chat_short: str | None
+    if scope == "current":
+        chat_short = (chat_id or "")[-8:] if chat_id else None
+        if not chat_short:
+            return "ERROR: chat_id is empty, cannot scope to 'current'"
+    else:
+        chat_short = None
+
+    try:
+        files = _walk_inbox(root, chat_short)
+    except OSError as exc:
+        return f"ERROR: walk inbox failed: {exc}"
+
+    items: list[dict] = []
+    for f in files:
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        items.append({
+            "name": f.name,
+            "path": str(f),
+            "size": st.st_size,
+            "mtime": st.st_mtime,
+            "chat_short": f.parent.parent.name,
+            "mid_short": f.parent.name,
+        })
+    items.sort(key=lambda it: it["mtime"], reverse=True)
+    items = items[:limit]
+    import json as _json
+    return _json.dumps({"items": items}, ensure_ascii=False)
 
 
 # Tool registry — Tasks 8 and 9 will append their entries below.
@@ -200,6 +294,38 @@ TOOL_DEFS: list[Tool] = [
                 },
             },
             "required": ["path"],
+            "additionalProperties": False,
+        },
+    ),
+    Tool(
+        name="feishu_list_inbox",
+        description=(
+            "List recent files landed in the local Feishu inbox. Returns a "
+            "JSON {items:[{name,path,size,mtime,chat_short,mid_short}]} sorted "
+            "by mtime descending. Use this when the user asks about a file "
+            "they just attached. "
+            "列出收件箱最近落盘的文件,按 mtime 倒序;用户问 '我刚发的那个文件' 时使用."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": (
+                        "Max items to return, default 20, capped at 50."
+                    ),
+                    "minimum": 1,
+                    "maximum": 50,
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["current", "all"],
+                    "description": (
+                        "'current' (default): only files attached in this "
+                        "chat. 'all': every chat's files."
+                    ),
+                },
+            },
             "additionalProperties": False,
         },
     ),

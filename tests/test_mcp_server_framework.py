@@ -78,13 +78,24 @@ def test_tool_defs_is_list():
     assert isinstance(feishu_io_tools.TOOL_DEFS, list)
 
 
-def test_handler_stubs_raise_not_implemented():
-    """handle_list_inbox stub still raises until task 9.
+def test_all_handlers_implemented():
+    """All three handlers are real callables, not NotImplementedError stubs.
 
-    send_file/send_image 已实现,这里只盯 list_inbox 占位."""
-    import asyncio
-
+    任务 7-9 完成后,三个 handler 都不应再抛 NotImplementedError."""
     from feishu_happy.tools import feishu_io_tools
 
-    with pytest.raises(NotImplementedError):
-        asyncio.run(feishu_io_tools.handle_list_inbox(None, "chat", {}))
+    for fn in (feishu_io_tools.handle_send_file,
+               feishu_io_tools.handle_send_image,
+               feishu_io_tools.handle_list_inbox):
+        # Calling with bad args returns ERROR string instead of raising NotImplementedError.
+        # 用错误参数调用应返回 ERROR 字符串,不应抛 NotImplementedError.
+        import asyncio
+        try:
+            out = asyncio.run(fn(None, "", {}))
+        except NotImplementedError:
+            pytest.fail(f"{fn.__name__} still a stub")
+        except Exception:
+            # Any other exception is fine — the handler just isn't a stub.
+            # 任何其他异常都可接受,只要不是 NotImplementedError.
+            continue
+        assert isinstance(out, str)
