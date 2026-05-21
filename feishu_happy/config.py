@@ -80,11 +80,26 @@ class OutboxConfig:
 
 
 @dataclass
+class InboxConfig:
+    """Feishu file ingest landing zone & GC policy / 飞书文件落盘 + GC 配置."""
+
+    root: str = "~/.feishu-happy/inbox"
+    inline_text_limit_kb: int = 8
+    gc_max_age_days: int = 7
+    gc_max_total_gb: int = 1
+
+    def expanded_root(self) -> Path:
+        """Expand ~ to absolute path / 展开 ~ 为绝对路径."""
+        return Path(self.root).expanduser()
+
+
+@dataclass
 class Config:
     feishu: FeishuConfig
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     access: AccessConfig = field(default_factory=AccessConfig)
     outbox: OutboxConfig = field(default_factory=OutboxConfig)
+    inbox: InboxConfig = field(default_factory=InboxConfig)
 
 
 # ── 加载 / 保存 ────────────────────────────────────────────────────────────────
@@ -130,6 +145,14 @@ def load(path: Path | None = None) -> Config:
         exclude_exts=list(outbox_raw.get("exclude_exts") or [".pyc", ".log"]),
     )
 
+    inbox_raw = raw.get("inbox") or {}
+    inbox = InboxConfig(
+        root=str(inbox_raw.get("root") or "~/.feishu-happy/inbox"),
+        inline_text_limit_kb=int(inbox_raw.get("inline_text_limit_kb", 8)),
+        gc_max_age_days=int(inbox_raw.get("gc_max_age_days", 7)),
+        gc_max_total_gb=int(inbox_raw.get("gc_max_total_gb", 1)),
+    )
+
     return Config(
         feishu=FeishuConfig(
             app_id=feishu_raw["app_id"],
@@ -138,6 +161,7 @@ def load(path: Path | None = None) -> Config:
         runtime=runtime,
         access=access,
         outbox=outbox,
+        inbox=inbox,
     )
 
 
@@ -176,6 +200,12 @@ def save(cfg: Config, path: Path | None = None) -> Path:
     lines.append(f"max_images_per_session = {cfg.outbox.max_images_per_session}")
     items = ", ".join(_esc(x) for x in cfg.outbox.exclude_exts)
     lines.append(f"exclude_exts = [{items}]")
+    lines.append("")
+    lines.append("[inbox]")
+    lines.append(f"root = {_esc(cfg.inbox.root)}")
+    lines.append(f"inline_text_limit_kb = {cfg.inbox.inline_text_limit_kb}")
+    lines.append(f"gc_max_age_days = {cfg.inbox.gc_max_age_days}")
+    lines.append(f"gc_max_total_gb = {cfg.inbox.gc_max_total_gb}")
     lines.append("")
 
     p.write_text("\n".join(lines), encoding="utf-8")
