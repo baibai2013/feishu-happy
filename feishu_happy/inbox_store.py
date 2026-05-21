@@ -20,6 +20,15 @@ INLINE_LIMIT_BYTES: int = 8 * 1024
 GC_MAX_AGE_DAYS: int = 7
 GC_MAX_TOTAL_BYTES: int = 1 * 1024 * 1024 * 1024
 
+# Text-like extensions eligible for inline preview / 可 inline 的文本扩展白名单
+TEXT_EXTS = {
+    ".txt", ".md", ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs",
+    ".java", ".kt", ".c", ".cpp", ".h", ".hpp",
+    ".sh", ".bash", ".sql", ".html", ".css", ".xml", ".csv",
+    ".json", ".yaml", ".yml", ".toml", ".ini", ".conf", ".log",
+    ".env.example",
+}
+
 
 def configure(*, root: Path, inline_text_limit_kb: int,
               gc_max_age_days: int, gc_max_total_gb: int) -> None:
@@ -59,4 +68,17 @@ def ingest_file(client, message_id: str, chat_id: str,
         f"绝对路径: {save_path}\n"
         f"如需查看完整内容,请用 Read 工具读这个绝对路径。"
     )
+
+    # Optional inline preview for small text files / 小文本文件 inline 预览
+    try:
+        if save_path.suffix.lower() in TEXT_EXTS:
+            disk_size = save_path.stat().st_size
+            if 0 < disk_size <= INLINE_LIMIT_BYTES * 4:
+                txt = save_path.read_text(encoding="utf-8", errors="replace")
+                if len(txt.encode("utf-8")) > INLINE_LIMIT_BYTES:
+                    txt = txt[: INLINE_LIMIT_BYTES // 2] + "\n…(截断,完整请用 Read 工具读)"
+                snippet += f"\n\n【文件内容】\n```\n{txt}\n```\n"
+    except Exception as exc:
+        log.warning("inline preview skipped for %s: %s", save_path, exc)
+
     return save_path, snippet
