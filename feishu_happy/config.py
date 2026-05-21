@@ -70,10 +70,21 @@ class AccessConfig:
 
 
 @dataclass
+class OutboxConfig:
+    """Claude session 结束后自动回发新生成图片的策略."""
+
+    auto_send_images: bool = True
+    max_images_per_session: int = 5
+    # exclude by ext (lower-case, with leading dot) for both image scan & future file scan
+    exclude_exts: list[str] = field(default_factory=lambda: [".pyc", ".log"])
+
+
+@dataclass
 class Config:
     feishu: FeishuConfig
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     access: AccessConfig = field(default_factory=AccessConfig)
+    outbox: OutboxConfig = field(default_factory=OutboxConfig)
 
 
 # ── 加载 / 保存 ────────────────────────────────────────────────────────────────
@@ -112,6 +123,13 @@ def load(path: Path | None = None) -> Config:
         allowed_user_ids=list(access_raw.get("allowed_user_ids") or []),
     )
 
+    outbox_raw = raw.get("outbox") or {}
+    outbox = OutboxConfig(
+        auto_send_images=bool(outbox_raw.get("auto_send_images", True)),
+        max_images_per_session=int(outbox_raw.get("max_images_per_session", 5)),
+        exclude_exts=list(outbox_raw.get("exclude_exts") or [".pyc", ".log"]),
+    )
+
     return Config(
         feishu=FeishuConfig(
             app_id=feishu_raw["app_id"],
@@ -119,6 +137,7 @@ def load(path: Path | None = None) -> Config:
         ),
         runtime=runtime,
         access=access,
+        outbox=outbox,
     )
 
 
@@ -151,6 +170,12 @@ def save(cfg: Config, path: Path | None = None) -> Path:
         lines.append(f"allowed_user_ids = [{items}]")
     else:
         lines.append("allowed_user_ids = []")
+    lines.append("")
+    lines.append("[outbox]")
+    lines.append(f"auto_send_images = {str(cfg.outbox.auto_send_images).lower()}")
+    lines.append(f"max_images_per_session = {cfg.outbox.max_images_per_session}")
+    items = ", ".join(_esc(x) for x in cfg.outbox.exclude_exts)
+    lines.append(f"exclude_exts = [{items}]")
     lines.append("")
 
     p.write_text("\n".join(lines), encoding="utf-8")
