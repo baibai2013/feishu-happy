@@ -7,7 +7,10 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import shutil
+import time
 from pathlib import Path
 
 from feishu_happy.feishu_sdk import download_file_resource
@@ -87,3 +90,100 @@ def ingest_file(client, message_id: str, chat_id: str,
         log.warning("inline preview skipped for %s: %s", save_path, exc)
 
     return save_path, snippet
+
+
+# ── GC ────────────────────────────────────────────────────────────────────────
+
+def _list_mid_dirs(root: Path) -> list[Path]:
+    """Return all <root>/<chat>/<mid> dirs (two levels deep) / 扫两层得到所有 mid 目录."""
+    if not root.exists():
+        return []
+    out: list[Path] = []
+    for chat_dir in root.iterdir():
+        if not chat_dir.is_dir():
+            continue
+        for mid_dir in chat_dir.iterdir():
+            if mid_dir.is_dir():
+                out.append(mid_dir)
+    return out
+
+
+def _dir_size(p: Path) -> int:
+    """Sum bytes under p / 累加目录字节."""
+    total = 0
+    try:
+        for f in p.rglob("*"):
+            if f.is_file():
+                try:
+                    total += f.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def gc_once(now: float | None = None) -> dict:
+    """Run one age + LRU GC pass over INBOX_ROOT.
+
+    Phase 1 删除 mtime 早于 GC_MAX_AGE_DAYS 的 mid 目录;
+    Phase 2 若总大小 > GC_MAX_TOTAL_BYTES,按 mtime 升序删到达标。
+    """
+    now = now if now is not None else time.time()
+    aged_removed: list[str] = []
+    lru_removed: list[str] = []
+
+    age_cutoff = now - GC_MAX_AGE_DAYS * 86400
+
+    # Phase 1: age / 龄期删除
+    for d in _list_mid_dirs(INBOX_ROOT):
+        try:
+            mtime = d.stat().st_mtime
+        except OSError:
+            log.warning("gc: stat failed for %s, skipped", d)
+            continue
+        if mtime < age_cutoff:
+            try:
+                shutil.rmtree(d)
+                aged_removed.append(str(d))
+            except FileNotFoundError:
+                aged_removed.append(str(d))
+            except OSError as exc:
+                log.warning("gc: rmtree %s failed: %s", d, exc)
+
+    # Phase 2: LRU size cap / LRU 限额
+    survivors: list[tuple[Path, float, int]] = []
+    for d in _list_mid_dirs(INBOX_ROOT):
+        try:
+            mtime = d.stat().st_mtime
+        except OSError:
+            continue
+        survivors.append((d, mtime, _dir_size(d)))
+
+    total = sum(sz for _, _, sz in survivors)
+    if total > GC_MAX_TOTAL_BYTES:
+        survivors.sort(key=lambda t: t[1])  # oldest first / 最旧先删
+        for d, _, sz in survivors:
+            if total <= GC_MAX_TOTAL_BYTES:
+                break
+            try:
+                shutil.rmtree(d)
+                lru_removed.append(str(d))
+                total -= sz
+            except FileNotFoundError:
+                lru_removed.append(str(d))
+                total -= sz
+            except OSError as exc:
+                log.warning("gc: lru rmtree %s failed: %s", d, exc)
+
+    return {"aged_removed": aged_removed, "lru_removed": lru_removed}
+
+
+async def gc_loop(interval_seconds: int = 86400) -> None:
+    """Background GC loop / 后台 GC 死循环."""
+    while True:
+        try:
+            gc_once()
+        except Exception:
+            log.exception("inbox gc_once error")
+        await asyncio.sleep(interval_seconds)
