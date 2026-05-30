@@ -11,7 +11,7 @@ from pathlib import Path
 
 from mcp.types import Tool
 
-from feishu_happy import feishu_sdk
+from feishu_happy import feishu_sdk, outbox_relay
 
 # Allowlist for feishu_send_file. Mirrors common doc/code/archive/media types
 # we expect Claude to want to ship to Feishu. Keep frozen — adding new types is
@@ -87,6 +87,8 @@ async def handle_send_file(client, chat_id: str, args: dict) -> str:
         return f"ERROR: feishu SDK raised: {exc}"
     if not ok:
         return "ERROR: feishu API rejected the upload"
+    # 登记到跨进程账本,handler 的 auto-outbox 据此排除,避免重复发送
+    outbox_relay.record_sent(chat_id, p)
     return "ok"
 
 
@@ -148,6 +150,8 @@ async def handle_send_image(client, chat_id: str, args: dict) -> str:
         return f"ERROR: feishu SDK raised: {exc}"
     if not ok:
         return "ERROR: feishu API rejected the upload"
+    # 登记到跨进程账本,handler 的 auto-outbox 据此排除,避免重复发送
+    outbox_relay.record_sent(chat_id, p)
     return "ok"
 
 

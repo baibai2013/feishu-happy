@@ -6,7 +6,10 @@ feishu_sdk.send_image_file。
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
+import time
 from pathlib import Path
 
 from PIL import Image, UnidentifiedImageError
@@ -30,6 +33,92 @@ _SKIP_DIR_NAMES = frozenset({
 # Default 30MB cap aligned with feishu_sdk._FILE_MAX_BYTES.
 # 30MB 上限与 feishu_sdk 对齐.
 _DEFAULT_FILE_MAX_BYTES = 30 * 1024 * 1024
+
+
+# ── 跨进程「已发送」账本 ────────────────────────────────────────────────────────
+# MCP server 子进程(feishu_send_file/feishu_send_image)显式发送后,把路径登记到
+# 这个 jsonl;handler 主进程的 auto-outbox 扫描 cwd 新文件时排除掉本轮已 MCP 发过的,
+# 避免「模型主动发一次 + outbox 又扫到同一文件发一次」的重复(线上确诊的双发 bug)。
+# 两个进程共享 ~/.feishu-happy/,append-one-line 在 POSIX 上对小写入原子,读侧容忍坏行。
+_LEDGER_PATH = Path.home() / ".feishu-happy" / "outbox_sent.jsonl"
+_LEDGER_TTL = 24 * 3600          # 读取时丢弃超过 1 天的记录
+_LEDGER_PRUNE_BYTES = 512 * 1024  # 文件超过此大小则在 record 时顺手裁剪
+
+
+def _ledger_path() -> Path:
+    """允许测试用 FEISHU_HAPPY_OUTBOX_LEDGER 覆盖路径。"""
+    override = os.environ.get("FEISHU_HAPPY_OUTBOX_LEDGER")
+    return Path(override) if override else _LEDGER_PATH
+
+
+def record_sent(chat_id: str, path: str | Path) -> None:
+    """MCP 发送成功后登记 (chat_id, 解析后的绝对路径, 时间戳)。
+
+    best-effort：任何异常都吞掉，绝不影响发送主流程。"""
+    try:
+        rp = str(Path(path).resolve())
+        lp = _ledger_path()
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps({"chat": chat_id or "", "path": rp, "ts": time.time()},
+                          ensure_ascii=False)
+        with lp.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+        # 文件偏大时顺手裁剪到仍新鲜的记录（best-effort，单进程串行 record 居多）
+        try:
+            if lp.stat().st_size > _LEDGER_PRUNE_BYTES:
+                _prune(lp)
+        except OSError:
+            pass
+    except Exception:
+        pass
+
+
+def _prune(lp: Path) -> None:
+    now = time.time()
+    fresh: list[str] = []
+    for raw in lp.read_text(encoding="utf-8").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            rec = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if now - rec.get("ts", 0) <= _LEDGER_TTL:
+            fresh.append(raw)
+    tmp = lp.with_suffix(".jsonl.tmp")
+    tmp.write_text("\n".join(fresh) + ("\n" if fresh else ""), encoding="utf-8")
+    tmp.replace(lp)
+
+
+def recently_sent(chat_id: str, since_ts: float) -> set[str]:
+    """返回该 chat 在 since_ts 之后经 MCP 发过的、已解析的绝对路径集合。
+
+    handler auto-outbox 用它来排除「本轮已显式发过」的文件。"""
+    out: set[str] = set()
+    try:
+        lp = _ledger_path()
+        if not lp.exists():
+            return out
+        now = time.time()
+        for raw in lp.read_text(encoding="utf-8").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            ts = rec.get("ts", 0)
+            if now - ts > _LEDGER_TTL:
+                continue
+            if rec.get("chat") != (chat_id or ""):
+                continue
+            if ts >= since_ts:
+                out.add(rec.get("path", ""))
+    except Exception:
+        pass
+    return out
 
 
 def _verify_image(p: Path) -> bool:
