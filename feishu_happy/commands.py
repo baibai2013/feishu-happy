@@ -36,6 +36,21 @@ _LOCAL_CMDS = {
 # 飞书等价命令重定向：用户输入 → 实际执行
 _REDIRECT_CMDS = {
     "/clear": "/new",
+    "/reset": "/new",
+    "/kill": "/stop",
+    "/abort": "/stop",
+    "/cancel": "/stop",
+    "/cd": "/cwd",
+    "/pwd": "/cwd",
+    "/info": "/status",
+    "/resume": "/threads",
+    "/list": "/threads",
+    "/ls": "/threads",
+    "/?": "/help",
+    "/h": "/help",
+    "/mem": "/memory",
+    "/perm": "/permissions",
+    "/perms": "/permissions",
 }
 
 # 飞书不支持的命令（TUI 专属）
