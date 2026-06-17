@@ -70,10 +70,51 @@ class AccessConfig:
 
 
 @dataclass
+class OutboxConfig:
+    """Claude session 结束后自动回发新生成图片/文件的策略.
+
+    Auto-send policy after a Claude session ends:
+    - images: image-channel re-upload (existing)
+    - files:  non-image file-channel re-upload (MVP-3)
+    """
+
+    auto_send_images: bool = True
+    max_images_per_session: int = 5
+    auto_send_files: bool = False
+    max_files_per_session: int = 3
+    # exclude by ext (lower-case, with leading dot) for both image scan & file scan
+    exclude_exts: list[str] = field(default_factory=lambda: [".pyc", ".log"])
+
+
+@dataclass
+class McpConfig:
+    """MCP (Model Context Protocol) server toggle / MCP 工具服务器开关."""
+
+    enabled: bool = True
+
+
+@dataclass
+class InboxConfig:
+    """Feishu file ingest landing zone & GC policy / 飞书文件落盘 + GC 配置."""
+
+    root: str = "~/.feishu-happy/inbox"
+    inline_text_limit_kb: int = 8
+    gc_max_age_days: int = 7
+    gc_max_total_gb: int = 1
+
+    def expanded_root(self) -> Path:
+        """Expand ~ to absolute path / 展开 ~ 为绝对路径."""
+        return Path(self.root).expanduser()
+
+
+@dataclass
 class Config:
     feishu: FeishuConfig
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     access: AccessConfig = field(default_factory=AccessConfig)
+    outbox: OutboxConfig = field(default_factory=OutboxConfig)
+    inbox: InboxConfig = field(default_factory=InboxConfig)
+    mcp: McpConfig = field(default_factory=McpConfig)
 
 
 # ── 加载 / 保存 ────────────────────────────────────────────────────────────────
@@ -112,6 +153,28 @@ def load(path: Path | None = None) -> Config:
         allowed_user_ids=list(access_raw.get("allowed_user_ids") or []),
     )
 
+    outbox_raw = raw.get("outbox") or {}
+    outbox = OutboxConfig(
+        auto_send_images=bool(outbox_raw.get("auto_send_images", True)),
+        max_images_per_session=int(outbox_raw.get("max_images_per_session", 5)),
+        auto_send_files=bool(outbox_raw.get("auto_send_files", False)),
+        max_files_per_session=int(outbox_raw.get("max_files_per_session", 3)),
+        exclude_exts=list(outbox_raw.get("exclude_exts") or [".pyc", ".log"]),
+    )
+
+    inbox_raw = raw.get("inbox") or {}
+    inbox = InboxConfig(
+        root=str(inbox_raw.get("root") or "~/.feishu-happy/inbox"),
+        inline_text_limit_kb=int(inbox_raw.get("inline_text_limit_kb", 8)),
+        gc_max_age_days=int(inbox_raw.get("gc_max_age_days", 7)),
+        gc_max_total_gb=int(inbox_raw.get("gc_max_total_gb", 1)),
+    )
+
+    mcp_raw = raw.get("mcp") or {}
+    mcp = McpConfig(
+        enabled=bool(mcp_raw.get("enabled", True)),
+    )
+
     return Config(
         feishu=FeishuConfig(
             app_id=feishu_raw["app_id"],
@@ -119,6 +182,9 @@ def load(path: Path | None = None) -> Config:
         ),
         runtime=runtime,
         access=access,
+        outbox=outbox,
+        inbox=inbox,
+        mcp=mcp,
     )
 
 
@@ -151,6 +217,23 @@ def save(cfg: Config, path: Path | None = None) -> Path:
         lines.append(f"allowed_user_ids = [{items}]")
     else:
         lines.append("allowed_user_ids = []")
+    lines.append("")
+    lines.append("[outbox]")
+    lines.append(f"auto_send_images = {str(cfg.outbox.auto_send_images).lower()}")
+    lines.append(f"max_images_per_session = {cfg.outbox.max_images_per_session}")
+    lines.append(f"auto_send_files = {str(cfg.outbox.auto_send_files).lower()}")
+    lines.append(f"max_files_per_session = {cfg.outbox.max_files_per_session}")
+    items = ", ".join(_esc(x) for x in cfg.outbox.exclude_exts)
+    lines.append(f"exclude_exts = [{items}]")
+    lines.append("")
+    lines.append("[inbox]")
+    lines.append(f"root = {_esc(cfg.inbox.root)}")
+    lines.append(f"inline_text_limit_kb = {cfg.inbox.inline_text_limit_kb}")
+    lines.append(f"gc_max_age_days = {cfg.inbox.gc_max_age_days}")
+    lines.append(f"gc_max_total_gb = {cfg.inbox.gc_max_total_gb}")
+    lines.append("")
+    lines.append("[mcp]")
+    lines.append(f"enabled = {str(cfg.mcp.enabled).lower()}")
     lines.append("")
 
     p.write_text("\n".join(lines), encoding="utf-8")

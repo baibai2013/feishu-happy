@@ -23,17 +23,35 @@ from lark_oapi.api.im.v1 import (
     ReplyMessageRequestBody,
 )
 
-from feishu_happy.feishu_sdk import build_card_json, send_rich_card
+from feishu_happy.feishu_sdk import (
+    build_card_json, send_rich_card, send_image_file, send_file_msg,
+)
 from feishu_happy.claude_runner import (
     compress_image,
     save_temp_image,
 )
 from feishu_happy.thread_router import Thread, get_router
 from feishu_happy import commands as cc_commands
+from feishu_happy import outbox_relay
+from feishu_happy.config import OutboxConfig
 
 log = logging.getLogger("feishu_happy.handler")
 
 ALLOWED_USER_IDS: set[str] = set()
+
+# Injected by service.start(); module-level so tests can monkeypatch
+# 由 service.start() 注入,模块级以便测试 monkeypatch
+_OUTBOX_CONFIG: OutboxConfig = OutboxConfig()
+
+
+def set_outbox_config(cfg: OutboxConfig) -> None:
+    """service.start() 注入运行时 outbox 设置."""
+    global _OUTBOX_CONFIG
+    _OUTBOX_CONFIG = cfg
+
+
+def get_outbox_config() -> OutboxConfig:
+    return _OUTBOX_CONFIG
 
 MAX_CARD_LEN = 3500
 MAX_DIFF_LINES = 50
@@ -42,6 +60,7 @@ MAX_DIFF_LINES = 50
 _SPINNER_FRAMES = [".", "..", "..."]
 _SPINNER_PREFIX = "🤔 思考中 "
 _SPINNER_TICK = 0.8  # 帧间隔秒数
+_PROGRESS_REFRESH = 2.0  # 进度卡无条件刷新间隔（让标题已用秒数实时跳动）
 
 # ── 自发卡片缓存：message_id → (title, content)，用于 parent_id 引用回查 ────
 # 飞书 GetMessage API 对 interactive 类型只返回 {"title": "..."}，拿不到正文，
@@ -401,11 +420,13 @@ async def handle_message(
     client: lark.Client,
     chat_id: str,
     text: str,
-    image_bytes: bytes | None = None,
+    image_bytes_list: list[bytes] | None = None,
     sender_id: str = "",
     message_id: str = "",
     parent_id: str = "",
+    file_paths: list[Path] | None = None,
 ):
+    file_paths = file_paths or []
     if ALLOWED_USER_IDS and sender_id not in ALLOWED_USER_IDS:
         log.warning("非白名单用户: %s", sender_id)
         return
@@ -457,13 +478,17 @@ async def handle_message(
         last_patch = [0.0]
         last_text = [""]                # 最后一次完整文本，用于结果卡
         spinner_idx = [0]               # 思考中动画当前帧索引
+        run_start = time.time()         # 进度卡标题实时耗时的基准
+
+        def _prog_title() -> str:
+            return f"⏳ 执行中 · {int(time.time() - run_start)}s"
 
         async def _do_patch():
             if not progress_id:
                 return
             todo_block = _build_todo_block(task_list)
             if not steps and not todo_block:
-                await _patch_card(client, progress_id, "⏳ 执行中", "处理中…", "grey")
+                await _patch_card(client, progress_id, _prog_title(), "处理中…", "grey")
                 return
             # 进度卡按字符数从尾部往前累，超出 MAX_CARD_LEN 就停并加省略提示。
             # todo_block 在"必保留"集合：先扣它的预算，剩余给 steps。
@@ -485,7 +510,7 @@ async def handle_message(
             if picked:
                 parts.append(sep.join(reversed(picked)))
             content = sep.join(parts)
-            await _patch_card(client, progress_id, "⏳ 执行中", content, "grey")
+            await _patch_card(client, progress_id, _prog_title(), content, "grey")
 
         async def _maybe_patch():
             now = time.time()
@@ -545,15 +570,20 @@ async def handle_message(
                 await _do_patch()
 
         async def _spinner_tick():
-            """思考期间无新事件时持续旋转 🤔 末尾的动画帧。"""
+            """后台持续刷新进度卡：推进 🤔 思考动画帧 + 让标题已用秒数实时跳动。
+
+            即使没有任何工具调用 / 纯文本生成（如简单问答），也每 _PROGRESS_REFRESH
+            秒刷新一次，让用户看到「执行中 · Ns」在走，而不是静止的「处理中…」。
+            """
             try:
                 while True:
                     await asyncio.sleep(_SPINNER_TICK)
-                    if not (steps and steps[-1].startswith(_SPINNER_PREFIX)):
-                        continue
-                    spinner_idx[0] = (spinner_idx[0] + 1) % len(_SPINNER_FRAMES)
-                    steps[-1] = _SPINNER_PREFIX + _SPINNER_FRAMES[spinner_idx[0]]
-                    if time.time() - last_patch[0] >= _SPINNER_TICK:
+                    # 末尾是思考行时推进动画帧
+                    if steps and steps[-1].startswith(_SPINNER_PREFIX):
+                        spinner_idx[0] = (spinner_idx[0] + 1) % len(_SPINNER_FRAMES)
+                        steps[-1] = _SPINNER_PREFIX + _SPINNER_FRAMES[spinner_idx[0]]
+                    # 无条件节流刷新：标题耗时实时更新（含无工具场景）
+                    if time.time() - last_patch[0] >= _PROGRESS_REFRESH:
                         last_patch[0] = time.time()
                         await _do_patch()
             except asyncio.CancelledError:
@@ -561,7 +591,10 @@ async def handle_message(
 
         async def on_text(t: str):
             last_text[0] = t
-            preview = t[:100] + "…" if len(t) > 100 else t
+            # 取累积文本的「尾部」而非头部：每次工具调用后会新起一行 💬，若取头部，
+            # 由于累积文本前缀不变，多行 💬 看起来完全一样(线上反馈的"思考重复")。
+            # 取尾部则每行展示最新进展，互不重复。
+            preview = "…" + t[-100:] if len(t) > 100 else t
             line = f"💬 {preview}"
             if steps and steps[-1].startswith("💬"):
                 steps[-1] = line
@@ -572,13 +605,36 @@ async def handle_message(
                 last_patch[0] = now
                 await _do_patch()
 
-        # 准备图片
-        image_paths = []
-        if image_bytes:
-            image_paths.append(save_temp_image(compress_image(image_bytes)))
+        # session 开始前的 wall clock,用作 outbox 扫描 cutoff —— 只挑 Claude run 期间新写入的图
+        before_ts = time.time()
+
+        # 准备图片:多张依次压缩 + 落盘成临时文件,路径 list 透传给 runner
+        image_paths: list[str] = []
+        for blob in (image_bytes_list or []):
+            try:
+                image_paths.append(save_temp_image(compress_image(blob)))
+            except Exception as exc:
+                log.warning("compress/save image failed, skipped: %s", exc)
 
         spinner_task = asyncio.create_task(_spinner_tick())
         new_session_id: str | None = None
+
+        # 把 file_paths 注入到 prompt:让 Claude 用 Read 工具读绝对路径
+        # inject file_paths into prompt: tell Claude to Read these abs paths
+        if file_paths:
+            paths_str = "\n".join(f"- {p}" for p in file_paths)
+            if text:
+                text = (
+                    f"用户上传/引用了以下文件,请用 Read 工具读取这些绝对路径再回答:\n"
+                    f"{paths_str}\n\n"
+                    f"用户消息:\n{text}"
+                )
+            else:
+                text = (
+                    f"用户上传了以下文件,请用 Read 工具读取这些绝对路径并总结内容:\n"
+                    f"{paths_str}"
+                )
+
         try:
             async with router.global_sema:
                 result, _, new_session_id = await thread.get_runner().run(
@@ -586,6 +642,7 @@ async def handle_message(
                     cwd=thread.cwd,
                     session_id=thread.session_id,
                     image_paths=image_paths,
+                    chat_id=chat_id,
                     on_tool_start=on_tool_start,
                     on_tool_result=on_tool_result,
                     on_text=on_text,
@@ -610,6 +667,55 @@ async def handle_message(
         # 写回 session_id 并落盘
         router.touch(thread, new_session_id)
 
+        # 本轮已经由 MCP 工具(feishu_send_image/_file)显式发过的文件,auto-outbox 要排除,
+        # 否则同一张图会被发两次(模型主动发 + outbox 扫到再发)。账本由 MCP 子进程写入。
+        mcp_sent = outbox_relay.recently_sent(chat_id, before_ts)
+
+        # 自动 outbox:扫 thread.cwd 在 Claude run 期间新写入的图,逐张回发
+        outbox_cfg = get_outbox_config()
+        if outbox_cfg.auto_send_images:
+            try:
+                new_imgs = outbox_relay.scan_new_images(
+                    thread.cwd,
+                    before_ts,
+                    max_n=outbox_cfg.max_images_per_session,
+                    exclude_exts=outbox_cfg.exclude_exts,
+                )
+                new_imgs = [p for p in new_imgs if str(p.resolve()) not in mcp_sent]
+                for img in new_imgs:
+                    try:
+                        await asyncio.to_thread(send_image_file, client, chat_id, str(img))
+                        log.info("outbox: sent %s", img)
+                    except Exception as exc:
+                        log.warning("outbox: send %s failed: %s", img, exc)
+            except Exception as exc:
+                log.warning("outbox: scan failed in %s: %s", thread.cwd, exc)
+
+        # Auto file outbox: scan cwd for non-image files written during this run.
+        # 自动文件回发:扫 cwd 找本次 Claude run 期间生成的非图文件,逐个回发.
+        if outbox_cfg.auto_send_files:
+            try:
+                file_excludes = (
+                    outbox_relay.DEFAULT_IMAGE_EXTS
+                    | outbox_relay.DEFAULT_EXCLUDE_EXTS_EXTRA
+                    | {(e or "").lower() for e in outbox_cfg.exclude_exts}
+                )
+                new_files = outbox_relay.scan_new_files(
+                    thread.cwd,
+                    before_ts,
+                    exclude_exts=file_excludes,
+                    max_results=outbox_cfg.max_files_per_session,
+                )
+                new_files = [f for f in new_files if str(f.resolve()) not in mcp_sent]
+                for f in new_files:
+                    try:
+                        await asyncio.to_thread(send_file_msg, client, chat_id, str(f))
+                        log.info("outbox: sent file %s", f)
+                    except Exception as exc:
+                        log.warning("outbox: send file %s failed: %s", f, exc)
+            except Exception as exc:
+                log.warning("outbox: file scan failed in %s: %s", thread.cwd, exc)
+
         # 进度卡：移除末尾的 🤔/💬 行，只保留工具步骤
         while steps and (steps[-1].startswith("💬") or steps[-1].startswith("🤔")):
             steps.pop()
@@ -617,7 +723,9 @@ async def handle_message(
 
         # 另发结果卡（触发推送）
         is_error = result.startswith("❌")
-        final_title = "❌ 执行出错" if is_error else "✅ 执行完成"
+        elapsed = time.time() - before_ts
+        suffix = f" · {elapsed:.1f}s" if elapsed >= 0.1 else ""
+        final_title = ("❌ 执行出错" if is_error else "✅ 执行完成") + suffix
         final_color = "red" if is_error else "green"
 
         # 优先用流式累积的最终文本，fallback 到 result 事件
